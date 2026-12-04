@@ -46,7 +46,17 @@ if(primary)app.whenReady().then(async()=>{
   window=new BrowserWindow({width:1500,height:980,minWidth:900,minHeight:680,title:'AFClip Content Library',backgroundColor:'#191919',webPreferences:{preload:path.join(__dirname,'preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false,partition:'persist:library-writer'}});
   const check=e=>{if(e.sender!==window.webContents||e.senderFrame!==window.webContents.mainFrame)throw new Error('Unknown sender');};
   const handle=(name,fn)=>ipcMain.handle('library:'+name,async(e,...args)=>{check(e);lifecycle.assertAvailable();requests++;try{return await fn(...args);}finally{requests--;}});
-  handle('pick',async()=>{const r=await dialog.showOpenDialog(window,{properties:['openFile','multiSelections'],filters:[{name:'Audio and video',extensions:['mp4','mov','mkv','webm','wav','mp3','flac','ogg','m4a']}]});return r.canceled?[]:r.filePaths;});
+  handle('pick',async mode=>{
+    const options=mode==='folder'?{properties:['openDirectory']}:mode==='file'?{properties:['openFile']}:
+      {properties:['openFile','multiSelections'],filters:[{name:'Audio and video',extensions:['mp4','mov','mkv','webm','wav','mp3','flac','ogg','m4a']}]};
+    const result=await dialog.showOpenDialog(window,options);
+    return result.canceled?[]:result.filePaths;
+  });
+  handle('refresh-project',async()=>{
+    if(!project)return;
+    const response=await exec(runtime.node,[path.join(__dirname,'../cli.ts'),'library-sync',project],{windowsHide:true});
+    return JSON.parse(response.stdout).result;
+  });
   handle('reveal',async id=>{const a=await command('inspect',{id});shell.showItemInFolder(a.path);});
   ipcMain.on('library:drag',async(e,id)=>{check(e);try{const item=await command('inspect',{id}),a=item.parent||item;if(a.availability!=='available')return;const iconPath=path.join(endpoint.catalogDir,'cache',a.sourceId+'.png');const icon=fs.existsSync(iconPath)?nativeImage.createFromPath(iconPath).resize({width:100}):nativeImage.createFromDataURL('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK1sAAAAASUVORK5CYII=');e.sender.startDrag({file:a.path,icon});}catch(error){console.error(error);}});
   handle('insert',async selection=>{if(!project)throw new Error('Open this browser from a AFClip project');const r=await exec(runtime.node,[path.join(__dirname,'../cli.ts'),'library-import',project,selection.id,...(selection.selection?['--selection',JSON.stringify(selection.selection)]:[])],{windowsHide:true});return JSON.parse(r.stdout);});

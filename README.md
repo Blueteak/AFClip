@@ -55,7 +55,7 @@ Use **File > Collect project…** or `af-clip collect <project-dir> <new-folder>
 
 Relink moved or replacement footage, audio and images from the project bin context menu or `af-clip relink`. Cuts and clip settings survive, and undo restores the old file reference.
 
-For relocated video and audio, import or rescan the new location in the Content Library first. Once identity verification finishes, **File > Refresh media locations** or `af-clip library-sync <project-dir>` adopts available locations for the saved source version. Timeline cuts and annotations stay unchanged; the saved project can use the recovered paths with the library offline. Deliberate source replacement and project-owned images still use Relink.
+For moved video or audio, select a missing item in the Content Library and choose **Locate…**. Pick its new folder or one original file. AFClip reconnects matching originals by content, including renamed files, and keeps their annotations and timeline cuts. Opening the library from a project also updates that project. After locating from the standalone library, use **File > Refresh media locations** in the editor.
 
 Exports use fast container and timestamp verification by default. Choose **Thorough** verification in the Export dialog or pass `--verify full` to also decode and count the output frames.
 
@@ -69,7 +69,7 @@ Mac measurements and setup are in [macOS performance](docs/macos-performance.md)
 
 Run `af-lib gui` for the standalone library, or `af-lib --help` for its CLI. Both use the same local service and persistent catalog. Imports reference originals in place; folders, tags, notes, named source ranges, shared undo, preparation jobs and cache controls work through either interface. Preview shares AFClip's native media presentation and fast-seek implementation.
 
-In AFClip, **File > Browse content library** or `Ctrl+L` opens its read-only browser. Assets and ranges can be added to the project bin; annotations are edited in the standalone library. See the [Content Library guide](docs/content-library.md) for commands, measured playback/seeking and remaining scope.
+In AFClip, **File > Browse content library** or `Ctrl+L` opens the project's library window. Add assets and ranges to the project bin or locate missing originals there. See the [Content Library guide](docs/content-library.md) for commands and playback measurements.
 
 ## Development reload
 

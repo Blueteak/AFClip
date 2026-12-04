@@ -79,6 +79,7 @@ async function main(){
   if(timeout<=0)throw new Error('--timeout must be positive seconds');
   if(positionals.length>(['import','register','rescan','call'].includes(command)?1:0))throw new Error(`Unexpected positional argument for ${command}`);
   if(['import','register','rescan'].includes(command)&&positionals[0])c.path=path.resolve(positionals[0]);
+  if(command==='locate-media'&&c.path)c.path=path.resolve(c.path);
   let payload=c;
   if(command==='call'){
     if(!positionals[0])throw new Error('call requires a JSON file or - for stdin');
@@ -112,6 +113,11 @@ async function main(){
     }
     const artifactJob=result.jobs.find((j:any)=>j.kind==='artifact'&&j.status==='completed');
     if(result.artifact&&artifactJob?.result)result.artifact={...result.artifact,...artifactJob.result};
+  }
+  if(command==='locate-media'&&!full&&!error){
+    const job=result.jobs[0],counts=job.result;
+    result={jobId:job.id,...(job.status==='completed'?{reconnected:counts.reconnected,remaining:counts.remaining,
+      ...(counts.unreadable?{unreadable:counts.unreadable}:{})}:{status:job.status})};
   }
   if(fields){const project=(o:any)=>Object.fromEntries(fields.map((key:string)=>{if(!(key in o))throw new Error(`Unknown result field: ${key}`);return [key,o[key]];}));result=command==='search'?{...result,items:result.items.map(project)}:project(result);}
   if(command==='frames'&&(!full||c['start-frame']!==undefined||c['frame-count']!==undefined))result=frameWindow(result,c['start-frame'],c['frame-count']);

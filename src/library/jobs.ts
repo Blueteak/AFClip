@@ -7,6 +7,7 @@ import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {Catalog,uid,now} from './store.ts';
 import {Operations} from './operations.ts';
+import {locateMedia} from './locate-media.ts';
 import {inspectMedia} from '../engine/probe.ts';
 import {assert,seconds,parseTime} from '../shared/project.ts';
 const require=createRequire(import.meta.url),ffmpeg=require('ffmpeg-static'),ffprobe=require('../shared/ffprobe.cjs');
@@ -47,7 +48,8 @@ export class Jobs {
     const j=this.db.nextJob();if(!j)return;
     this.active=j;j.status='running';j.startedAt=now();this.update(j,'Starting',0);
     try {
-      if(j.kind==='scan')await this.scan!(j);else if(j.kind==='verify')await this.verify(j);else if(j.kind==='artifact')await this.artifact(j);else if(j.kind==='thumbnail')await this.thumbnail(j);else await this.prepare(j);
+      if(j.kind==='locate-media')await locateMedia(this,j);
+      else if(j.kind==='scan')await this.scan!(j);else if(j.kind==='verify')await this.verify(j);else if(j.kind==='artifact')await this.artifact(j);else if(j.kind==='thumbnail')await this.thumbnail(j);else await this.prepare(j);
       if(j.status!=='cancelled'){j.status='completed';j.progress=1;j.phase='Ready';}
     }catch(e:any){if(j.status!=='cancelled'){j.status='failed';j.error=e.message;}}
     finally {j.finishedAt=now();this.db.job(j);this.active=null;this.changed();setTimeout(()=>this.pump(),0);}

@@ -2,6 +2,7 @@
 const $=id=>document.getElementById(id), params=new URLSearchParams(location.search),readonly=params.get('mode')==='afclip';
 const state={overview:null,items:[],selected:null,selectedIds:new Set(),selectionAnchor:null,selectionGeneration:0,folder:params.get('folder')||'',collection:'',deleted:false,kind:'video',nextOffset:null,complete:true,searching:false,dirty:false,tags:new Set(),generation:0,previewGeneration:0};
 let requestsInFlight=0,reloadReady=false;
+const locateJobs=new Map();
 function setBrowserView(mode){
   $('assets').classList.toggle('asset-list',mode==='list');$('thumb-size').hidden=mode==='list';
   for(const view of ['grid','list'])$('view-'+view).setAttribute('aria-pressed',view===mode);
@@ -71,11 +72,28 @@ function drawNavigation(){const o=state.overview;$('navigation').replaceChildren
   $('undo').disabled=!o.history.some(h=>!h.undone);$('redo').disabled=!o.history.some(h=>h.undone);
   $('job-count').textContent=o.jobs.filter(j=>['queued','running'].includes(j.status)).length||'';
 }
-async function refresh(){state.overview=await api('overview');drawNavigation();await search('keep');if(state.selected&&!state.dirty){try{const previous=state.selected,a=await api('inspect',{id:previous.id});state.selected=a;if(a.sourceId!==previous.sourceId){try{await openPreview(a);}catch(error){say(error.message,true);}}window.drawAnnotationTimeline?.();}catch{state.selected=null;}}selectedActions();}
+async function refresh(){
+  state.overview=await api('overview');drawNavigation();await search('keep');
+  const previous=state.selected,generation=state.selectionGeneration;
+  if(previous&&!state.dirty){
+    try{
+      const a=await api('inspect',{id:previous.id});
+      if(generation===state.selectionGeneration&&state.selected===previous&&!state.dirty){
+        state.selected=a;
+        if(a.sourceId!==previous.sourceId||a.availability!==previous.availability||a.path!==previous.path){
+          try{await openPreview(a);}catch(error){say(error.message,true);}
+        }
+        window.drawAnnotationTimeline?.();
+      }
+    }catch{if(state.selected===previous&&generation===state.selectionGeneration)state.selected=null;}
+  }
+  selectedActions();await checkLocate();
+}
 function selectedActions(){
   const a=state.selected,available=a?.availability==='available'&&!a.deleted;
   $('organize').hidden=readonly;$('organize').disabled=!a||!!a.purged;
   $('organize').textContent=a?.deleted?'Restore…':a?.folder==='inbox'?'Keep in library…':'Organize';
+  const locating=!!a&&locateJobs.has(a.id);$('locate').hidden=readonly||!a||a.availability!=='unavailable'||!!a.deleted||!!a.purged;$('locate').disabled=locating||a?.source.status!=='verified';$('locate').title=a?.source.status==='pending'?'Restore the original location to finish verification':'Find the moved original · Ctrl+L';$('locate').textContent=locating?'Locating…':'Locate…';
   for(const id of ['reveal-original','drag-original']){$(id).hidden=!window.libraryNative;$(id).disabled=!available;}
   $('insert').disabled=!available;$('edit-library').disabled=!a;
   $('new-range').disabled=readonly||!a||a.deleted||a.folder==='inbox'||a.source.status!=='verified';
@@ -230,11 +248,72 @@ for(const direction of ['undo','redo'])click(direction,async()=>{if(!await aband
 for(const id of ['search','tag-filter','min-duration','max-duration'])$(id).addEventListener(id==='search'?'input':'change',()=>{drawFilters();clearTimeout(eventTimer);eventTimer=setTimeout(()=>search().catch(e=>say(e.message,true)),0);});
 click('insert',async()=>{if(!window.libraryNative)throw new Error('Open the library browser from AFClip');const a=state.selected;let selection;if(state.temporarySelection){selection={revision:a.revision,sourceId:a.sourceId};if(a.kind==='audio'){const rate=Number(a.source.metadata.streams.find(s=>s.codec_type==='audio').sample_rate);Object.assign(selection,{startSample:Math.round(markIn*rate),endSample:Math.round(markOut*rate)});}else{const frames=await api('frames',{id:a.id}),pts=frames.ticks.map(t=>t*frames.timeBase.num/frames.timeBase.den),nearest=t=>{const i=pts.findIndex(p=>p>=t-0.000001);return i<0?pts.length:i;};Object.assign(selection,{startFrame:nearest(markIn),endFrame:nearest(markOut)});}}await window.libraryNative.insert({id:state.insertRange?.id||a.id,selection});say('Added to AFClip project bin');});
 click('edit-library',()=>window.libraryNative?.edit(state.selected.id));
-document.addEventListener('keydown',e=>{const typing=/INPUT|TEXTAREA|SELECT/.test(e.target.tagName);if((e.ctrlKey||e.metaKey)&&!e.altKey&&!$('dialog').open){const key=e.key.toLowerCase();if(key==='f'){e.preventDefault();if(e.shiftKey)$('filter-toggle').click();else{$('search').focus();$('search').select();}return;}if(key==='b'&&!e.shiftKey){e.preventDefault();$('toggle-sidebar').click();return;}if(key==='1'||key==='2'){e.preventDefault();setKind(key==='1'?'video':'audio').catch(e=>say(e.message,true));return;}}if(e.key==='Escape'&&e.target.id==='search'){if($('search').value){$('search').value='';$('search').dispatchEvent(new Event('input'));}$('search').blur();return;}if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){e.preventDefault();if($('dialog').open){if(submitDialog&&!readonly)$('dialog-form').requestSubmit();return;}return;}if(typing||$('dialog').open)return;if(e.code==='Space'){e.preventDefault();play().catch(e=>say(e.message,true));}if(e.key.toLowerCase()==='i'){markIn=time;state.insertRange=null;state.temporarySelection=true;showMarks();}if(e.key.toLowerCase()==='o'){markOut=time;state.insertRange=null;state.temporarySelection=true;showMarks();}if(wave&&!e.ctrlKey&&!e.metaKey&&!e.altKey){const zoom={'=':1.6,'+':1.6,'-':1/1.6,'\\':0}[e.key];if(zoom!=null){e.preventDefault();zoom?wave.zoomBy(zoom):wave.fit();}}if(!readonly&&(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){e.preventDefault();$(e.shiftKey?'redo':'undo').click();}});
+// Native pickers fill a path field; typed paths work without the desktop bridge.
+const pickButtons=(target,kinds)=>window.libraryNative?kinds.map(kind=>`<button type="button" data-pick="${kind}" data-target="${target}">Choose ${kind}…</button>`).join(''):'';
+$('dialog-content').addEventListener('click',e=>{const b=e.target.closest('[data-pick]');if(!b)return;Promise.resolve(window.libraryNative.pick(b.dataset.pick)).then(paths=>{const p=Array.isArray(paths)?paths[0]:paths;const field=$(b.dataset.target);if(p&&field&&b.isConnected){field.value=p;if(b.dataset.target==='locate-path')$('dialog-form').requestSubmit();}}).catch(e=>say(e.message,true));});
+// Recovery: one picked file or folder reconnects every verified match in the catalog.
+click('locate',locateDialog);
+function locateDialog(){
+  const a=state.selected;if(readonly||!a||a.availability!=='unavailable'||a.deleted||a.source.status!=='verified'||locateJobs.has(a.id))return;
+  dialog('Locate original',`<p>${esc(a.name)}<small class="locate-old" title="Last known location">${esc(a.path||'')}</small></p><label>File or folder<input id="locate-path" required spellcheck="false" placeholder="D:\\Footage"></label>${pickButtons('locate-path',['file','folder'])}`,async()=>{
+    const r=await api('locate-media',{id:a.id,path:$('locate-path').value.trim()}),job=r.jobs?.[0];
+    if(!job)throw new Error('Locate did not start');
+    locateJobs.set(a.id,job.id);say(`Locating ${a.name}…`);
+  },'Locate');
+  $('locate-path').focus();
+}
+async function checkLocate(){
+  for(const [assetId,id] of [...locateJobs]){
+    const j=await api('jobs',{id});
+    if(locateJobs.get(assetId)!==id||['queued','running'].includes(j.status))continue;
+    locateJobs.delete(assetId);
+    const {reconnected=0,remaining=0,unreadable=0}=j.result||{};
+    const details=[];
+    if(j.status==='failed')details.push(j.error||'Locate failed');
+    if(j.status==='cancelled')details.push('Locate cancelled');
+    if(reconnected)details.push(`Reconnected ${reconnected} original${reconnected===1?'':'s'}`);
+    else if(j.status==='completed')details.push(remaining?'No verified matches found':'All verified originals are available');
+    if(remaining)details.push(`${remaining} still missing`);
+    if(unreadable)details.push(`${unreadable} unreadable`);
+    if(reconnected&&params.get('mode')==='project'&&window.libraryNative?.refreshProject){
+      try{
+        const sync=await window.libraryNative.refreshProject();
+        if(sync?.relocated)details.push('Project updated');
+      }catch{details.push('Retry project update with File > Refresh media locations');}
+    }
+    say(details.join(' · '),j.status==='failed'||(!reconnected&&remaining>0));
+    if(state.selected?.id===assetId)selectedActions();
+  }
+}
+// Discovery: watched folders import new media; existing mappings keep their folder and hierarchy.
+click('watch-folders',watchFolders);
+const samePath=(x,y)=>{const n=p=>String(p||'').trim().replace(/[\\/]+/g,'/').replace(/\/$/,'').toLowerCase();return n(x)===n(y);};
+async function watchFolders(){
+  const mappings=await api('source-folders'),folders=state.overview.folders;
+  const folderName=id=>{const f=folders.find(f=>f.id===id);return f?folderPath(f):id;};
+  dialog('Watch Folders',`<label>Folder<input id="watch-path" spellcheck="false" placeholder="D:\\Recordings"></label>${pickButtons('watch-path',['folder'])}<button type="button" id="watch-add">Watch</button>${mappings.length?`<div class="section-label">Folders</div>`:''}${mappings.map(m=>`<div class="manager-row"><span class="flex">${esc(m.path)}<small>${esc(folderName(m.folder))}${m.hierarchy?' · hierarchy':''}${m.watched?' · watching':''}</small></span><button type="button" data-watch="${m.id}">${m.watched?'Stop watching':'Watch'}</button><button type="button" data-unmap="${m.id}" title="Remove mapping · assets stay in the library">Remove</button></div>`).join('')}`,null);
+  click('watch-add',async()=>{
+    const path=$('watch-path').value.trim();if(!path)throw new Error('Folder path required');
+    const existing=mappings.find(m=>samePath(m.path,path));
+    if(existing){
+      if(existing.watched){say('Already watching this folder');return;}
+      await api('source-folder-save',{id:existing.id,revision:existing.revision,watched:true});
+      await api('rescan',{id:existing.id});
+    }else{const m=await api('source-folder-save',{path,folder:state.folder&&state.folder!=='inbox'?state.folder:'root',watched:true});await api('rescan',{id:m.id});}
+    say('Watching folder · scan queued');await refresh();return watchFolders();
+  });
+  $('dialog-content').querySelectorAll('[data-watch],[data-unmap]').forEach(b=>b.onclick=async()=>{try{
+    const m=mappings.find(m=>m.id===(b.dataset.watch||b.dataset.unmap));
+    if(b.dataset.watch){await api('source-folder-save',{id:m.id,revision:m.revision,watched:!m.watched});if(!m.watched)await api('rescan',{id:m.id});say(m.watched?'Stopped watching · assets kept':'Watching folder · scan queued');}
+    else{if(!confirm(`Remove the mapping for ${m.path}? Assets stay in the library.`))return;await api('source-folder-remove',{id:m.id,revision:m.revision});say('Mapping removed · assets kept');}
+    await refresh();await watchFolders();
+  }catch(e){say(e.message,true);}});
+}
+document.addEventListener('keydown',e=>{const typing=/INPUT|TEXTAREA|SELECT/.test(e.target.tagName);if((e.ctrlKey||e.metaKey)&&!e.altKey&&!$('dialog').open){const key=e.key.toLowerCase();if(key==='f'){e.preventDefault();if(e.shiftKey)$('filter-toggle').click();else{$('search').focus();$('search').select();}return;}if(key==='l'&&!e.shiftKey&&!readonly){e.preventDefault();locateDialog();return;}if(key==='b'&&!e.shiftKey){e.preventDefault();$('toggle-sidebar').click();return;}if(key==='1'||key==='2'){e.preventDefault();setKind(key==='1'?'video':'audio').catch(e=>say(e.message,true));return;}}if(e.key==='Escape'&&e.target.id==='search'){if($('search').value){$('search').value='';$('search').dispatchEvent(new Event('input'));}$('search').blur();return;}if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){e.preventDefault();if($('dialog').open){if(submitDialog&&!readonly)$('dialog-form').requestSubmit();return;}return;}if(typing||$('dialog').open)return;if(e.code==='Space'){e.preventDefault();play().catch(e=>say(e.message,true));}if(e.key.toLowerCase()==='i'){markIn=time;state.insertRange=null;state.temporarySelection=true;showMarks();}if(e.key.toLowerCase()==='o'){markOut=time;state.insertRange=null;state.temporarySelection=true;showMarks();}if(wave&&!e.ctrlKey&&!e.metaKey&&!e.altKey){const zoom={'=':1.6,'+':1.6,'-':1/1.6,'\\':0}[e.key];if(zoom!=null){e.preventDefault();zoom?wave.zoomBy(zoom):wave.fit();}}if(!readonly&&(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){e.preventDefault();$(e.shiftKey?'redo':'undo').click();}});
 window.addEventListener('beforeunload',e=>{if(state.dirty||window.hasAnnotationDrafts?.()){e.preventDefault();e.returnValue='';}});
 const events=new EventSource('/v1/events');let refreshTimer;events.onmessage=()=>{if(!refreshTimer)refreshTimer=setTimeout(()=>{refreshTimer=null;refresh().catch(e=>say(e.message,true));},150);};events.onerror=()=>{$('connection').textContent='Reconnecting…';};events.onopen=()=>{$('connection').textContent='Local catalog · connected';};
 $('insert').hidden=!readonly&&params.get('mode')!=='project';$('edit-library').hidden=!readonly;
-if(readonly)for(const id of ['import','new-folder','new-collection','tags-manager','undo','redo','author','history','cache-manager','jobs'])$(id).hidden=true;
+if(readonly)for(const id of ['import','new-folder','new-collection','tags-manager','undo','redo','author','history','cache-manager','watch-folders','jobs'])$(id).hidden=true;
 window.libraryPreviewMetrics=()=>({time,playing,native:native?{...native.stats}:null,video:[...(native?.entries.values()||[])].map(e=>{const q=e.content?.getVideoPlaybackQuality?.();return {time:e.content?.currentTime,quality:q?{total:q.totalVideoFrames,dropped:q.droppedVideoFrames}:null,presentedTime:e.presentedTime};}),prepared:!!preview?.seekProxy});
 const reloadKey='afclip-library-dev-view';
 window.afclipPrepareReload=()=>{

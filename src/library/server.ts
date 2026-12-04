@@ -53,6 +53,12 @@ async function command(c:any):Promise<any> {
     case 'source-folder-remove':result=db.transaction('Remove source folder mapping',c.author||'agent',()=>{const s=db.get(c.id,'source-folder');db.check(s,c.revision);db.remove(s.id);return {removed:s.id,assetsPreserved:true};});break;
     case 'import':case 'register':result=importFiles(c);break;
     case 'rescan':return intake.queue(c);
+    case 'locate-media': {
+      const source=ops.source(ops.asset(c.id));
+      assert(source.status==='verified'&&source.hash,'This original was never verified. Reconnect its original location first.');
+      assert(typeof c.path==='string'&&c.path.trim(),'Choose a file or folder to search');
+      return {jobs:[jobs.enqueueTask('locate-media',{sourceId:source.id,path:path.resolve(c.path)})]};
+    }
     case 'replace': {const a=ops.asset(c.id);db.check(a,c.revision);assert(c.confirm==='reset-annotations','Confirm reset-annotations to accept replacement');const file=fs.realpathSync(c.path),stat=fs.statSync(file);assert(stat.isFile()&&supported.test(file),'Replacement must be audio/video');result=db.transaction('Accept replacement',c.author||'agent',()=>{const source=db.put('source',{id:uid('source'),locations:[file],size:stat.size,mtimeMs:stat.mtimeMs,status:'pending',duration:{num:0,den:1}});for(const r of db.related('range','assetId',a.id))ops.mutate({command:'range-delete',id:r.id,revision:r.revision});return db.put('asset',{...a,sourceId:source.id,tags:[],notes:'',takes:[],blocks:[],duration:0});});jobs.enqueue('verify',a.id);break;}
     case 'purge': {const a=ops.asset(c.id);db.check(a,c.revision);assert(a.deleted&&c.confirm==='purge-catalog-record','Trash the asset first, then confirm purge-catalog-record');result=db.transaction('Purge catalog annotations',c.author||'agent',()=>{
       const ids=new Set([a.id,...db.related('range','assetId',a.id).map(r=>r.id)]);

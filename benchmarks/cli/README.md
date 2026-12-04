@@ -14,6 +14,12 @@ project state, and command output contracts are unchanged.
 
 ## Output tokens
 
+`af-lib locate-media --id ASSET_ID --path PATH --wait` returns the job ID and
+counts of reconnected and still-missing verified sources. Unreadable paths add
+an `unreadable` count. Without `--wait`, a pending job returns its ID and
+status. `--full` includes the job record. A completed two-source recovery
+measured 39 tokens with `tiktoken` / `o200k_base`.
+
 `generation-start/select/accept` follow the edit-delta contract. Deltas include only
 changed generation records; ordinary unchanged jobs are omitted. `--full` keeps
 complete snapshots. `generation-status` returns 30 slots by default, max 100, with

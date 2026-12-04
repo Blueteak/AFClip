@@ -1,19 +1,4 @@
 'use strict';
-// These controls use the same versioned operations as the CLI.
-if(!readonly){
-  const sourceButton=document.createElement('button');sourceButton.id='source-folders';sourceButton.textContent='Source Folders';
-  $('tags-manager').before(sourceButton);sourceButton.onclick=()=>sourceFolders().catch(e=>say(e.message,true));
-}
-async function sourceFolders(){
-  const roots=await api('source-folders');
-  dialog('Source folders',`<p>Discover files without moving them. A mapping gives new AFClip imports a permanent home. Watching runs while the library service is open.</p><label>Mapping<select id="source-choice"><option value="">New source folder</option>${roots.map(r=>`<option value="${r.id}">${esc(r.path)}</option>`).join('')}</select></label><label>Folder on disk<input id="source-path" placeholder="D:\\Audio Effects"></label><label>Library folder<select id="source-home">${folderOptions()}</select></label><label class="checkbox-label"><input type="checkbox" id="source-hierarchy">Match subfolders in the library</label><label class="checkbox-label"><input type="checkbox" id="source-watch">Discover new files automatically</label><p>Unavailable drives leave existing annotations intact.</p><button type="button" id="source-scan">Rescan selected source</button><button type="button" id="source-remove">Remove mapping</button>`,async()=>{
-    const old=roots.find(r=>r.id===$('source-choice').value);
-    await api('source-folder-save',{id:old?.id,revision:old?.revision,path:$('source-path').value,folder:$('source-home').value,hierarchy:$('source-hierarchy').checked,watched:$('source-watch').checked});say('Source-folder mapping saved');
-  });
-  $('source-choice').onchange=()=>{const r=roots.find(r=>r.id===$('source-choice').value);$('source-path').value=r?.path||'';$('source-home').value=r?.folder||'root';$('source-hierarchy').checked=!!r?.hierarchy;$('source-watch').checked=!!r?.watched;};
-  click('source-scan',async()=>{const id=$('source-choice').value;if(!id)throw new Error('Save a mapping before rescanning it');await api('rescan',{id});say('Source scan queued. Progress is available in Jobs.');closeDialog();});
-  click('source-remove',async()=>{const old=roots.find(r=>r.id===$('source-choice').value);if(!old)throw new Error('Choose an existing mapping');await api('source-folder-remove',{id:old.id,revision:old.revision});say('Mapping removed; existing assets preserved');closeDialog();});
-}
 const reviewButton=document.createElement('button');reviewButton.id='review-artifacts';reviewButton.textContent='Review artifacts';reviewButton.type='button';$('prepare').before(reviewButton);
 reviewButton.onclick=()=>reviewArtifacts().catch(e=>say(e.message,true));
 async function reviewArtifacts(){

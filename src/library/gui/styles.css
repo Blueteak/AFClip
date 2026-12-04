@@ -268,3 +268,4 @@ body{grid-template-rows:auto minmax(0,1fr) 28px}
 
 .compact-span-row{min-height:36px}
 .compact-span-row .annotation-track-head{padding-top:3px;padding-bottom:3px}
+#dialog-content p .locate-old{display:block;color:var(--text-3);font:10px var(--mono);line-height:1.5;overflow-wrap:anywhere}

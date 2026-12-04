@@ -5,6 +5,7 @@ const specs:Record<string,string>={
   overview:'full:boolean fields:list',inspect:'id rangeOffset:number sourceId',original:'id',preview:'id start-frame:number frame-count:number',frames:'id start-frame:number frame-count:number',selection:'id revision:number sourceId startFrame:number endFrame:number startSample:number endSample:number',
   waveform:'id start duration bins:number summary:boolean',
   import:'path paths:json folder limit:number hierarchy:boolean',register:'path paths:json projectId projectPath',
+  'locate-media':'id path',
   annotate:'id revision:number name notes tags:list takes:json blocks:json annotationTracks:json trackId',
   'range-save':'assetId revision:number id name notes tags:list trackId startFrame:number endFrame:number startSample:number endSample:number',
   'range-delete':'id revision:number',move:'id revision:number folder',promote:'id revision:number folder',
@@ -19,6 +20,7 @@ const specs:Record<string,string>={
   checkpoint:'name',checkpoints:'','checkpoint-restore':'id confirm',cache:'','cache-clear':'','cache-budget':'bytes:number',close:'',apply:'operations:json',call:''
 };
 const notes:Record<string,string>={
+  'locate-media':'Reconnect missing verified originals by content. --id selects the missing asset. --path accepts a folder or the matching file. A file also searches its containing folder. --wait returns reconnected and remaining source counts.',
   frames:'Exact stored ticks and timeBase. --start-frame N --frame-count N pages the index (default 120, max 10000); nextFrame continues. --full returns the entire index.',
   preview:'Frame count and timing by default; --start-frame N --frame-count N returns stored timestamps. --full includes all timestamps and raw source metadata.',
   search:'Compact by default. --full includes source metadata. --folder inbox means Inbox only; --include-inbox includes it alongside the library. Follow nextOffset until complete.',
