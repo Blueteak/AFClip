@@ -24,7 +24,7 @@ function initialize() {
 function electron(role, args = []) {
   if (!roles[role]) throw new Error('Unknown AFClip process role');
   return packaged ? {binary: executable, args: ['--afclip-role=' + role, ...args]}
-    : {binary: require('electron'), args: [path.join(root, roles[role]), ...args]};
+    : {binary: process.versions.electron ? process.execPath : require('electron'), args: [path.join(root, roles[role]), ...args]};
 }
 function compatible(other) {
   // Legacy development services have no release identity. Installed builds never use them.

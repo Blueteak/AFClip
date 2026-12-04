@@ -3,6 +3,7 @@ const lifecycle = require('../shared/lifecycle.cjs');
 const projectDialogs = require('../desktop/projects.cjs');
 const { app, BrowserWindow, Menu, ipcMain, dialog, protocol, shell, clipboard } = require('electron');
 const { execFile } = require('node:child_process');
+const { once } = require('node:events');
 const { promisify } = require('node:util');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -319,6 +320,7 @@ app.whenReady().then(async () => {
     const env = {...process.env}; delete env.ELECTRON_RUN_AS_NODE;
     const launch = runtime.electron('library', ['--project',projectDir,url.toString()]);
     const child = require('node:child_process').spawn(launch.binary, launch.args, { windowsHide:true, detached:true, stdio:'ignore', env });
+    await once(child, 'spawn');
     child.unref(); return {opened:true};
   });
   handle('edit-library', async id => {

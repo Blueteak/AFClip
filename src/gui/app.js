@@ -306,6 +306,10 @@ document.addEventListener('pointerover', e => {
 document.addEventListener('pointerdown', hideTip, true);
 document.addEventListener('wheel', hideTip, { passive: true, capture: true });
 
+function browseLibrary(id, folder) {
+  return api.library(id, folder).catch(error => report(error, 'Could not open Content Library'));
+}
+
 // ---------------------------------------------------------------- Actions
 const actions = {};
 const MENUS = ['File', 'Edit', 'Clip', 'Timeline', 'View', 'Help'];
@@ -324,7 +328,7 @@ const hasSelection = () => selection.size > 0 || !!selTransition || !!selMarker 
 action('newProject', { menu: 'File', group: 0, label: 'New Project…', icon: 'folder', keys: ['Ctrl+N'], desc: 'Create a project folder and switch to it.', run: () => perform(() => api.newProject(), result => result ? `Opening project: ${result.path}` : 'New project cancelled') });
 action('openProject', { menu: 'File', group: 0, label: 'Open Project…', icon: 'folder', keys: ['Ctrl+O'], desc: 'Choose an existing project folder and switch to it.', run: () => perform(() => api.openProject(), result => result ? `Opening project: ${result.path}` : 'Open project cancelled') });
 action('import', { menu: 'File', group: 1, label: 'Import media…', icon: 'import', keys: ['Ctrl+I'], desc: 'Add footage, music, sound effects or images. Originals stay where they are.', enabled: editable, run: () => importMedia() });
-action('library', { menu: 'File', group: 1, label: 'Browse content library…', icon: 'folder', keys: ['Ctrl+L'], desc: 'Browse and preview reusable assets and ranges. Edit annotations in the standalone library.', run: () => api.library() });
+action('library', { menu: 'File', group: 1, label: 'Browse content library…', icon: 'folder', keys: ['Ctrl+L'], desc: 'Browse and preview reusable assets and ranges. Edit annotations in the standalone library.', run: () => browseLibrary() });
 action('importGraphic', { menu: 'File', group: 1, label: 'Import HTML asset folder…', icon: 'graphic', keys: ['Ctrl+Shift+I'], desc: 'Add an HTML/CSS/JS graphic. The folder needs an index.html.', enabled: editable, run: () => importMedia('graphic') });
 action('export', { menu: 'File', group: 2, label: 'Export…', icon: 'export', keys: ['Ctrl+M'], desc: 'Render an H.264/AAC MP4 of the sequence or the In/Out range.', enabled: () => editable() && clips().length > 0, run: () => openExport() });
 action('collect', { menu: 'File', group: 2, label: 'Collect project…', icon: 'folder', keys: ['Ctrl+Alt+S'], desc: 'Copy the saved project, all bin media and HTML assets into a new portable folder. History and caches are excluded.', enabled: editable, run: () => perform(() => { say('Collecting project…'); return api.collectProject(project().revision); }, result => result ? `Collected project: ${result.path}` : 'Collection cancelled') });
@@ -1640,7 +1644,7 @@ function drawMedia() {
     if (mediaFolder(m) !== folder) {
       folder = mediaFolder(m);
       list.append(h('div', { class: 'section-title' }, folder === 'Inbox'
-        ? h('button', { onclick: () => perform(() => api.library(undefined, 'inbox')), 'aria-label': 'Open Inbox in content library', tip: { title: 'Open Inbox in content library' } }, folder)
+        ? h('button', { onclick: () => browseLibrary(undefined, 'inbox'), 'aria-label': 'Open Inbox in content library', tip: { title: 'Open Inbox in content library' } }, folder)
         : folder));
     }
     const used = usage.get(m.id) || 0, d = secs(m.duration), selectedRange = link?.end != null;
@@ -1657,7 +1661,7 @@ function drawMedia() {
       hint: [{ keys: '#Click', text: 'preview' }, { keys: '#Double-click', text: 'add at playhead' }, { keys: '#Drag', text: 'to timeline' }] });
     row.onclick = () => { binSelection = m.id; list.focus(); drawMedia(); openSource(m); };
     row.ondblclick = () => editable() && addMediaAt(m, null, playF);
-    row.oncontextmenu = e => { binSelection = m.id; drawMedia(); contextMenu(e, [{ label: 'Add at playhead on a new track', icon: 'plus', keys: ['Enter'], disabled: !editable(), run: () => addMediaAt(m, null, playF) }, { label: 'Preview in Source monitor', icon: 'eye', run: () => openSource(m) }, ...(m.metadata?.library ? [{label:'Open in content library',icon:'folder',run:()=>api.library(m.metadata.library.assetId)}, {label:link.temporary?'Copy source library ID':'Copy library ID',icon:'copy',run:()=>perform(()=>api.copyText(mediaLibraryId(m)), 'Library ID copied')}]:[]), ...(m.kind !== 'graphic' ? [{label:'Relink media…',icon:'link',disabled:!editable(),keys:actions.relink.keys,run:()=>relinkMedia(m)}] : []), {label:'Remove from project bin',icon:'x',disabled:!!used||!editable(),run:()=>edit(()=>({ops:[{op:'remove',collection:'media',id:m.id}],pre:{['usage:'+m.id]:snapshot.revisions['usage:'+m.id]||0},message:'Removed from bin'}))}]); };
+    row.oncontextmenu = e => { binSelection = m.id; drawMedia(); contextMenu(e, [{ label: 'Add at playhead on a new track', icon: 'plus', keys: ['Enter'], disabled: !editable(), run: () => addMediaAt(m, null, playF) }, { label: 'Preview in Source monitor', icon: 'eye', run: () => openSource(m) }, ...(m.metadata?.library ? [{label:'Open in content library',icon:'folder',run:()=>browseLibrary(m.metadata.library.assetId)}, {label:link.temporary?'Copy source library ID':'Copy library ID',icon:'copy',run:()=>perform(()=>api.copyText(mediaLibraryId(m)), 'Library ID copied')}]:[]), ...(m.kind !== 'graphic' ? [{label:'Relink media…',icon:'link',disabled:!editable(),keys:actions.relink.keys,run:()=>relinkMedia(m)}] : []), {label:'Remove from project bin',icon:'x',disabled:!!used||!editable(),run:()=>edit(()=>({ops:[{op:'remove',collection:'media',id:m.id}],pre:{['usage:'+m.id]:snapshot.revisions['usage:'+m.id]||0},message:'Removed from bin'}))}]); };
     row.ondragstart = e => { hideTip(); e.dataTransfer.setData('application/x-afclip-media', m.id); e.dataTransfer.effectAllowed = 'copy'; dragMedia = m; };
     row.ondragend = () => { dragMedia = null; clearDropGhost(); };
     if(m.metadata.asset&&m.metadata.asset.role!=='content'){
