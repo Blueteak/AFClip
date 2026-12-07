@@ -18,7 +18,9 @@ const roles = {
 function initialize() {
   if (!packaged) return;
   process.env.AFCLIP_NODE_PATH = node;
-  process.env.PATH = path.join(resources, 'bin') + path.delimiter + path.dirname(node) + path.delimiter + (process.env.PATH || '');
+  const commands = process.platform === 'darwin' ? path.join(os.homedir(), '.local/bin') : path.join(resources, 'commands');
+  const dirs = (process.env.PATH || '').split(path.delimiter);
+  process.env.PATH = [...new Set([path.dirname(node), ...dirs, commands, path.join(resources, 'bin')])].join(path.delimiter);
   delete process.env.ELECTRON_RUN_AS_NODE;
 }
 function electron(role, args = []) {

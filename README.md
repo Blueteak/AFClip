@@ -20,7 +20,7 @@ Minimize the tokens needed to complete an editing task. Default output reports u
 
 The [editing prototype](docs/editing-prototype.md) loads a project folder, imports source media, commits atomic edits through a background Node engine, updates an Electron GUI over a local change stream, and coordinates headless frame renders and MP4 exports. The same commands handle GUI and CLI edits. Source decoding now streams through bounded live-frame buffers instead of writing a whole-clip RGBA cache.
 
-Windows installer builds are available through the manually dispatched **Windows installer** GitHub Actions workflow. The default build produces a private artifact, not a public release. Download its `AFClip-…-windows-x64-setup.exe`, run it, and choose **New project** or **Open project**. It installs for the current user, adds AFClip and Content Library to Start, and registers `af-clip` / `af-lib` for new terminals. No account or developer tools are required. Unsigned development artifacts can trigger Windows security warnings; public publication requires signing.
+Windows installer builds are available through the manually dispatched **Windows installer** GitHub Actions workflow. The default build produces a private artifact, not a public release. Download its `AFClip-…-windows-x64-setup.exe`, run it, and choose **New project** or **Open project**. It installs for the current user, adds AFClip and Content Library to Start, and registers `af-lib` plus each available editor command (`af-clip` and `afclip`) for new terminals. No account or developer tools are required. Unsigned development artifacts can trigger Windows security warnings; public publication requires signing.
 
 Build on Windows x64 with Node 24+ and Visual Studio C++ Build Tools plus the Windows SDK:
 
@@ -41,9 +41,9 @@ npm start -- /path/to/project
 af-clip export /path/to/project exports/sample-first-edit.mp4 --mode gpu --wait
 ```
 
-`npm link` registers `af-clip` and `af-lib` on all platforms. Both commands work from any directory, and relative project/media paths resolve from your current directory. The commands use this checkout, so pulled changes are available immediately. Keep the checkout in place; run `npm unlink --global afclip-prototypes` to remove the commands. If your terminal cannot find them, add the global npm bin directory to PATH: `npm config get prefix` on Windows, or that prefix plus `/bin` on macOS/Linux, then reopen the terminal.
+`npm link` registers `af-lib` and checks both editor names, `af-clip` and `afclip`. Each free name runs the same CLI. The commands work from any directory, and relative project/media paths resolve from your current directory. The commands use this checkout, so pulled changes are available immediately. Keep the checkout in place; run `npm run cli:unlink` to remove the commands. If your terminal cannot find them, add the global npm bin directory to PATH: `npm config get prefix` on Windows, or that prefix plus `/bin` on macOS/Linux, then reopen the terminal.
 
-The executable is named `af-clip` to avoid Apple's `/usr/bin/afclip` audio clipping checker on macOS. If you linked an older version, run `npm unlink --global afclip-prototypes` before updating, then `npm link` again. `npm run afclip -- <command> ...` still works from the checkout.
+On Macs with Apple's `/usr/bin/afclip` audio utility, use `af-clip`. From the checkout, `npm run afclip -- <command> ...` and `npm run af-clip -- <command> ...` always run the editor CLI.
 
 The example references local recordings and audio on this PC. It is not a portable media bundle. `npm run edit:example` assembles the example through engine commands when it does not already contain clips, and refuses to overwrite an existing edit. See the [prototype guide](docs/editing-prototype.md) for creating your own project, editing batches, graphics, checkpoints, GPU prerequisites and current limits.
 

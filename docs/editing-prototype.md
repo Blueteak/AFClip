@@ -6,7 +6,7 @@ The first complete edit is exported locally at `exports/sample-first-edit.mp4`: 
 
 ## Run it
 
-Use Node 24 or newer, run `npm ci`, then `npm link` to register `af-clip` and `af-lib` globally. Dependencies pin Electron, FFmpeg and ffprobe; a separate FFmpeg installation is unnecessary.
+Use Node 24 or newer, run `npm ci`, then `npm link` to register `af-lib` and each available editor name (`af-clip` and `afclip`) globally. Dependencies pin Electron, FFmpeg and ffprobe; a separate FFmpeg installation is unnecessary.
 
 ```powershell
 af-clip --help

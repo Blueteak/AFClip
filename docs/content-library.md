@@ -11,7 +11,7 @@ af-lib --help
 af-lib search --kind audio
 ```
 
-Node 24 or newer is required. Run `npm ci` and `npm link` from the checkout once to register `af-clip` and `af-lib` globally. The GUI and CLI automatically start the same headless service. Its default catalog is `%LOCALAPPDATA%\AFClip\Library`. `AFCLIP_LIBRARY_HOME` selects another active catalog; individual CLI commands can also use `--catalog PATH`. SQLite stores annotations, identity records, project references, jobs and bounded history. Disposable artifacts live in the catalog's `cache` directory. Media stays at its original path.
+Node 24 or newer is required. Run `npm ci` and `npm link` from the checkout once to register `af-lib` and each available editor name (`af-clip` and `afclip`) globally. The GUI and CLI automatically start the same headless service. Its default catalog is `%LOCALAPPDATA%\AFClip\Library`. `AFCLIP_LIBRARY_HOME` selects another active catalog; individual CLI commands can also use `--catalog PATH`. SQLite stores annotations, identity records, project references, jobs and bounded history. Disposable artifacts live in the catalog's `cache` directory. Media stays at its original path.
 
 `npm run library:dev` or `af-lib gui --dev` watches the library HTML, CSS and JavaScript plus shared AFClip styles, native preview and timeline code. It reloads after a short debounce and preserves the selected asset, filters, playhead and In/Out marks. Reload waits while annotations are unsaved, a dialog is open, playback is running, a request is in flight or an input has focus. Save your edit and move focus out of the field to apply a pending reload. Main-process, preload and service code still require restarting their processes.
 

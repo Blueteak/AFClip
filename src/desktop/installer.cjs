@@ -4,6 +4,7 @@ const path=require('node:path');
 const {execFileSync}=require('node:child_process');
 const runtime=require('../shared/runtime.cjs');
 const lifecycle=require('../shared/lifecycle.cjs');
+const {editorNames,occupiedCommand}=require('../shared/cli-aliases.cjs');
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 async function main(){
   const action=process.argv[2],lock=path.join(lifecycle.directory,'updating.json');
@@ -31,9 +32,19 @@ async function main(){
     return;
   }
   if(!['install','uninstall'].includes(action))throw new Error('Unknown installer action');
-  const command=`$ErrorActionPreference='Stop'; $key=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment'); $old=$key.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $parts=@($old -split ';' | Where-Object { $_ -and $_.TrimEnd('\\') -ine $env:AFCLIP_COMMAND_DIR.TrimEnd('\\') }); if($env:AFCLIP_PATH_ACTION -eq 'install'){$parts+= $env:AFCLIP_COMMAND_DIR}; $key.SetValue('Path',($parts -join ';'),[Microsoft.Win32.RegistryValueKind]::ExpandString); $key.Close()`;
+  const bundled=path.join(runtime.resources,'bin'),directory=path.join(runtime.resources,'commands');
+  const command=`$ErrorActionPreference='Stop'; $key=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment'); $old=$key.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $parts=@($old -split ';' | Where-Object { $_ -and $_.TrimEnd('\\') -notin @($env:AFCLIP_COMMAND_DIR,$env:AFCLIP_OLD_COMMAND_DIR) }); if($env:AFCLIP_PATH_ACTION -eq 'install'){$parts+= $env:AFCLIP_COMMAND_DIR}; $key.SetValue('Path',($parts -join ';'),[Microsoft.Win32.RegistryValueKind]::ExpandString); $key.Close()`;
   try{
-    execFileSync(path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe'),['-NoProfile','-NonInteractive','-Command',command],{windowsHide:true,env:{...process.env,AFCLIP_COMMAND_DIR:path.join(runtime.resources,'bin'),AFCLIP_PATH_ACTION:action}});
+    if(action==='install'){
+      fs.mkdirSync(directory,{recursive:true});
+      for(const name of [...editorNames,'af-lib']){
+        const source=path.join(bundled,(name==='af-lib'?name:'af-clip')+'.cmd');
+        if(editorNames.includes(name)&&occupiedCommand(name,directory,source))continue;
+        try{fs.copyFileSync(source,path.join(directory,name+'.cmd'),fs.constants.COPYFILE_EXCL);}
+        catch(error){if(error.code!=='EEXIST')throw error;}
+      }
+    }
+    execFileSync(path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe'),['-NoProfile','-NonInteractive','-Command',command],{windowsHide:true,env:{...process.env,AFCLIP_COMMAND_DIR:directory,AFCLIP_OLD_COMMAND_DIR:bundled,AFCLIP_PATH_ACTION:action}});
   }finally{if(action==='install')fs.rmSync(lock,{force:true});}
 }
 main().catch(e=>{console.error(e.message);process.exitCode=1;});

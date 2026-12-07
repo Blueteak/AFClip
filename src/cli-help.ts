@@ -1,3 +1,16 @@
+const transformHelp=`Inspect a visual clip: af-clip inspect <project-dir> --collection clips --id <clip-id>
+Read result.items[0].transform. Omitted fields use these defaults:
+  x=0, y=0: offset in project pixels from centered placement. Positive moves right/down.
+  scale=1: size multiplier, greater than 0. rotation=0: clockwise degrees about the center.
+  fit="fit": contain the whole image or video. "fill" covers the frame and crops excess.
+  opacity=1: 0 is transparent, 1 is opaque. Clip fades multiply opacity.
+Edit with af-clip apply <project-dir> <batch.json>. Copy inspect.result.revisions into batch.preconditions.
+For a track in a folder, include its folder revision from inspect as well.
+Example batch operation:
+  {"op":"put","collection":"clips","value":{"id":"CLIP_ID","transform":{"x":120,"scale":1.25,"fit":"fill"}}}
+put replaces the whole transform. Copy existing fields you want to keep. Use {} to reset all fields.
+`;
+
 const REFERENCE=`AFClip first editing slice. Every command prints JSON except help.
 
   af-clip create <project-dir> [--name NAME] [--width 1920 --height 1080 --fps 30]
@@ -80,6 +93,7 @@ Points use Ease In/Out between gains and multiply clip volume and fades. One poi
 gain-1 anchors at clip edges; two or more hold endpoint values outside their span.
 Use [] to clear automation. Inspect returns revision keys. New IDs and missing relationship keys have revision 0.
 Put updates supplied fields. Remove uses {op:"remove",collection:"clips",id:"ID"}.
+${transformHelp}
 Fade: visual clips fade to transparent, revealing lower tracks or black; audio fades from/to silence.
 Combined video/audio clips fade both; detach-audio first for independent picture and sound fades.
 fade snaps to the nearest frame and leaves an omitted side unchanged; 0 or --remove clears it.
@@ -126,10 +140,11 @@ export function clipHelp(topic?:string){
 
 ${usage.map(line=>line.trim().split(' ')[1]).filter((v,i,a)=>a.indexOf(v)===i).join(' | ')}
 
-help COMMAND: usage and editing contract. help all: full reference.
+help COMMAND: usage and editing contract. help transform: clip placement and opacity. help all: full reference.
 JSON output; --full includes raw data, --pretty indents. Edits return changes.
 `;
  if(topic==='all')return REFERENCE;
+ if(topic==='transform')return transformHelp;
  const lines=usage.filter(line=>line.trim().split(' ')[1].split('|').includes(topic));
  if(!lines.length)throw new Error(`Unknown command: ${topic}`);
  let notes='';
@@ -145,6 +160,7 @@ JSON output; --full includes raw data, --pretty indents. Edits return changes.
  if(topic==='fade')notes=section('Fade:','Clip effects:');
  if(['params','param-set'].includes(topic))notes=section('Parameters:','Folders contain');
  if(topic==='inspect')notes='--id ID or --collection media|tracks|clips|transitions|markers|folders|sequences selects objects. --since REVISION returns changes from retained session history; unavailable history returns HISTORY_UNAVAILABLE. Use --since separately from filters. Inactive sequence timelines require --full; active timeline arrays remain at project level.\n';
+ if(topic==='inspect')notes+='For clip position, scale, rotation, fit/fill and opacity, see help transform.\n';
  if(['source-inspect','source-frames'].includes(topic))notes+='Frame windows use --start-frame N --frame-count N (default 120, max 10000). nextFrame continues the exact stored index. --full includes all timestamps.\n';
  return lines.join('\n')+'\n'+notes+'Times accept decimal seconds or fractions. --full includes raw data; --pretty indents.\n';
 }

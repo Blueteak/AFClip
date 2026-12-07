@@ -9,6 +9,9 @@
     "library:gui": "node src/library/cli.ts gui",
     "library:dev": "node src/library/cli.ts gui --dev",
     "afclip": "node src/cli.ts",
+    "af-clip": "node src/cli.ts",
+    "postinstall": "node scripts/link-editor-commands.cjs",
+    "cli:unlink": "node scripts/link-editor-commands.cjs --unlink && npm unlink --global afclip-prototypes",
     "start": "node src/gui/launch.cjs",
     "dev": "node src/gui/launch.cjs --dev",
     "dev:install": "node scripts/install-dev-launcher.cjs",
@@ -32,7 +35,6 @@
     "parse5": "^8.0.0"
   },
   "bin": {
-    "af-clip": "src/cli.ts",
     "af-lib": "src/library/cli.ts"
   },
   "engines": {

@@ -10,7 +10,7 @@ The app bundles Node, Electron, FFmpeg and native arm64 ffprobe. Preview uses GP
 
 ## Terminal commands
 
-First launch from Applications registers `af-clip` and `af-lib` in `~/.local/bin`. Existing commands are preserved. **Help > Install terminal commands…** retries registration. Shell users need that directory on PATH; agents launched by AFClip receive bundled runtime paths automatically. Apple's `/usr/bin/afclip` is untouched.
+First launch from Applications registers `af-lib` in `~/.local/bin` and checks `af-clip` and `afclip` separately. Each available name opens the editor CLI. On Macs with Apple's `/usr/bin/afclip` audio utility, use `af-clip`. **Help > Install terminal commands…** retries registration. Add `~/.local/bin` to your shell PATH if needed.
 
 ## Build
 

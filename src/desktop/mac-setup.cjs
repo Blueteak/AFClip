@@ -4,6 +4,7 @@ const os=require('node:os');
 const {spawn}=require('node:child_process');
 const {app,dialog,Menu,shell}=require('electron');
 const runtime=require('../shared/runtime.cjs');
+const {editorNames,occupiedCommand}=require('../shared/cli-aliases.cjs');
 
 function moveFromDiskImage(){
   if(process.platform!=='darwin'||!runtime.packaged||app.isInApplicationsFolder())return false;
@@ -26,14 +27,19 @@ function moveFromDiskImage(){
 function installCommands(){
   const directory=path.join(os.homedir(),'.local/bin');
   fs.mkdirSync(directory,{recursive:true});const conflicts=[];
-  for(const name of ['af-clip','af-lib']){
-    const target=path.join(runtime.resources,'bin',name),link=path.join(directory,name);
+  for(const name of [...editorNames,'af-lib']){
+    const target=path.join(runtime.resources,'bin',name==='afclip'?'af-clip':name),link=path.join(directory,name);
     try{
       const stat=fs.lstatSync(link);
       if(stat.isSymbolicLink()&&path.resolve(path.dirname(link),fs.readlinkSync(link))===target)continue;
       conflicts.push(link);continue;
     }catch(error){if(error.code!=='ENOENT')throw error;}
-    fs.symlinkSync(target,link);
+    if(editorNames.includes(name)){
+      const conflict=occupiedCommand(name,directory,target);
+      if(conflict){conflicts.push(conflict);continue;}
+    }
+    try{fs.symlinkSync(target,link);}
+    catch(error){if(error.code!=='EEXIST')throw error;conflicts.push(link);}
   }
   return {directory,conflicts};
 }

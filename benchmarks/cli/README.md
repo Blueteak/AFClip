@@ -106,8 +106,10 @@ from retained undo/redo history; it cannot be combined with filters. Expired
 history returns `HISTORY_UNAVAILABLE`, requiring a fresh inspection. Full output
 does not cancel explicitly requested filters or windows.
 
-Top-level help is a command index. `help COMMAND` includes its usage and contract;
-`help all` retains the full reference. Library `schema` remains machine-readable.
+Top-level help is a command index. `help COMMAND` includes its usage and contract.
+`help transform` covers clip placement, defaults and an example edit in 224 tokens
+with `tiktoken` / `o200k_base`. `help all` retains the full reference.
+Library `schema` remains machine-readable.
 
 Project edits return `baseRevision`, `revision`, changed `revisions`, and history.
 `changes` contains new or changed objects grouped by collection, plus changed
