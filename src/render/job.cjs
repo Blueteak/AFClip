@@ -9,6 +9,7 @@ const ffmpeg = require('ffmpeg-static'), ffprobe = require('../shared/ffprobe.cj
 const { compile, seconds, automationPoints, automationExpression } = require('./timeline.cjs');
 const { getFrameIndex, decodeFrameTimestamps } = require('./frame-index.cjs');
 const { verifyOutput } = require('./verify.cjs');
+const { reviewSize, reviewFilter } = require('../shared/review-image.cjs');
 const config = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const work = path.join(path.dirname(process.argv[2]), 'render');
 const children = new Set(); let cancelled = false, partial;
@@ -119,9 +120,12 @@ async function main() {
   cancelCheck();
   fs.mkdirSync(path.dirname(config.output), { recursive: true });
   partial = path.join(path.dirname(config.output), `.${path.basename(config.output)}.${config.jobId}.partial${path.extname(config.output)}`);
+  const imageSize = config.kind === 'frame' ? reviewSize(config.imageSize) : null;
+  // Compose at project resolution, then resize directly into the destination volume.
+  const originalFrame = imageSize && imageSize !== 'full' ? path.join(work, 'review-original.png') : null;
   const renderConfig = { ...config, project, width, height, begin, end, plan, media, graphics, ffmpeg, nativeEncoder, work, audio: audio?.output,
     decodeStrides: config.kind === 'export' ? require('./decode-strides.cjs')(plan, media, begin, end, project.fps.num / project.fps.den) : {},
-    decodedBudgetBytes: Math.min(project.cacheLimitBytes || 256 * 1024 * 1024, 512 * 1024 * 1024), partial };
+    decodedBudgetBytes: Math.min(project.cacheLimitBytes || 256 * 1024 * 1024, 512 * 1024 * 1024), partial: originalFrame || partial };
   const renderFile = path.join(work, 'renderer.json');
   if (config.kind === 'preview' && config.nativePreview) {
     const prepareSeekCache = require('./seek-cache.cjs');
@@ -190,14 +194,8 @@ async function main() {
   }
   let imageDimensions = {};
   if (config.kind === 'frame') {
-    const { reviewSize, reviewFilter } = require('../shared/review-image.cjs');
-    const imageSize = reviewSize(config.imageSize);
-    if (imageSize !== 'full') {
-      // Compose at project resolution so pixel-based graphics keep their layout.
-      const original = path.join(work, 'review-original.png');
-      fs.renameSync(partial, original);
-      try { await run('review-image', ffmpeg, ['-v', 'error', '-y', '-i', original, '-vf', reviewFilter(imageSize), '-frames:v', '1', partial]); }
-      finally { fs.rmSync(original, { force: true }); }
+    if (originalFrame) {
+      await run('review-image', ffmpeg, ['-v', 'error', '-y', '-i', originalFrame, '-vf', reviewFilter(imageSize), '-frames:v', '1', partial]);
     }
     const png = fs.readFileSync(partial);
     imageDimensions = { width: png.readUInt32BE(16), height: png.readUInt32BE(20), imageSize };
@@ -210,7 +208,7 @@ async function main() {
 function cleanIntermediates() {
   // All targets are fixed children of this job's resolved render directory.
   const root = path.resolve(work);
-  for (const name of ['audio.wav', 'video.h264', 'graphics', 'profile']) {
+  for (const name of ['audio.wav', 'video.h264', 'review-original.png', 'graphics', 'profile']) {
     const target = path.resolve(root, name);
     if (!target.startsWith(root + path.sep)) continue;
     try { fs.rmSync(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); }
