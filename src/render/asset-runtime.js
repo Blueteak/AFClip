@@ -140,7 +140,6 @@ window.AssetRuntime = class AssetRuntime {
         this.transitionFallbacks.set(key,fromIncoming?tr.toClipId:tr.fromClipId);
       }
     }
-    for(const [id,e] of this.entries)if(!transitions.has(id)&&!id.startsWith('content:')){e.iframe.style.visibility='hidden';if(e.output)e.output.hidden=true;}
     for(const [id,entry] of entries){
       const item=active.get(id);
       if(item?.transition){
@@ -154,13 +153,25 @@ window.AssetRuntime = class AssetRuntime {
       }else{
         // An effect can make an opaque source fully transparent. Never expose
         // that source while its first processed frame is still in flight.
-        entry.layer.style.visibility=this.needsComposition(item)?'hidden':'';
+        const composed=this.needsComposition(item),previous=this.previousItems?.get(id);
+        entry.layer.style.visibility=composed?'hidden':'';
+        if(this.setup.compositeTransitions&&composed&&previous?.transition){
+          const transition=this.entries.get('transition:'+previous.transition.id);
+          if(transition?.output&&!transition.output.hidden){
+            // Keep the last painted pixels on this track until compose draws
+            // the surviving clip. Reuse the canvases without copying a frame.
+            const spare=entry.effectOutput;
+            entry.effectOutput=transition.output;
+            transition.output=spare;
+          }
+        }
         // Retain a completed frame during scrubbing and same-time value edits,
         // but never resurrect it on re-entry or a rewind to a reveal's start.
         // The unprocessed source stays hidden until compose produces output.
-        if(entry.effectOutput&&(!this.needsComposition(item)||!this.previousItems?.has(id)||(seeking&&item.progress<=0&&item.sourceTime!==this.previousItems.get(id).sourceTime)))entry.effectOutput.hidden=true;
+        if(entry.effectOutput&&(!composed||!previous||(seeking&&item.progress<=0&&item.sourceTime<previous.sourceTime)))entry.effectOutput.hidden=true;
       }
     }
+    for(const [id,e] of this.entries)if(!transitions.has(id)&&!id.startsWith('content:')){e.iframe.style.visibility='hidden';if(e.output)e.output.hidden=true;}
     this.previousItems=active;
   }
   async frame(items,entries){const epoch=++this.epoch;await this.work?.catch(()=>{});if(this.closed||epoch!==this.epoch)return;const work=this.compose(items,entries,epoch);this.work=work;try{await work;}finally{if(this.work===work)this.work=null;}}
