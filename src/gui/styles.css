@@ -214,7 +214,7 @@ input[type="range"]:disabled { cursor: default; opacity: .5; }
 .compact-preview #transport-buttons :is([data-action="markIn"], [data-action="markOut"], .gap) { display: none; }
 .compact-preview #workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); grid-template-areas: "mon"; }
 .compact-preview .monitor { margin-bottom: 2px; border-radius: 3px; }
-.compact-preview .command-center { pointer-events: none; background: none; border-color: transparent; }
+.compact-preview .command-center { -webkit-app-region: drag; pointer-events: none; background: none; border-color: transparent; }
 .compact-preview .command-center > .icon, .compact-preview .command-center .kbd-group { display: none; }
 
 /* Monitor */
