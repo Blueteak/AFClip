@@ -12,7 +12,7 @@ let args=supplied.filter(arg=>arg!==flag);
 if(!flag&&!args.some(arg=>!arg.startsWith('--'))){
   try{
     const first=JSON.parse(require('node:fs').readFileSync(path.join(require('../shared/lifecycle.cjs').directory,'workspace.json'),'utf8'))[0];
-    if(first?.role==='editor'&&first.project){role='editor';args=[first.project];}
+    if(first?.role==='editor'&&first.project){role='editor';args=[first.project,...(first.preview?['--preview']:[])];}
     else if(first?.role==='library'){role='library';args=['--catalog',first.catalog,...(first.project?['--project',first.project]:[])];}
   }catch{}
 }

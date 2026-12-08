@@ -14,6 +14,9 @@ project state, and command output contracts are unchanged.
 
 ## Output tokens
 
+`af-clip preview <project-dir>` returns the player window's process ID once it opens.
+A six-digit PID takes 12 tokens for the complete response with `o200k_base`.
+
 `af-lib locate-media --id ASSET_ID --path PATH --wait` returns the job ID and
 counts of reconnected and still-missing verified sources. Unreadable paths add
 an `unreadable` count. Without `--wait`, a pending job returns its ID and

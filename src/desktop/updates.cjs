@@ -105,8 +105,8 @@ module.exports = function updates(window, project) {
     let skippedCurrent=false;
     for(const item of workspace){
       if(!skippedCurrent&&JSON.stringify(item)===JSON.stringify(currentWindow)){skippedCurrent=true;continue;}
-      const args=item.role==='editor'?[item.project]:['--catalog',item.catalog,...(item.project?['--project',item.project]:[])];
-      const launch=runtime.electron(item.role,args);const child=spawn(launch.binary,launch.args,{detached:true,stdio:'ignore',windowsHide:true});child.on('error',e=>{error=e.message;});child.unref();
+      const args=item.role==='editor'?[item.project,...(item.preview?['--preview']:[])]:['--catalog',item.catalog,...(item.project?['--project',item.project]:[])];
+      const launch=runtime.electron(item.role,args);const child=spawn(launch.binary,launch.args,{detached:true,stdio:'ignore'});child.on('error',e=>{error=e.message;});child.unref();
     }
   }
   return {show};

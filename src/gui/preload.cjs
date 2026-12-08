@@ -18,6 +18,7 @@ window.addEventListener('error', event => {
   else show();
 }, true);
 contextBridge.exposeInMainWorld('afclip', Object.freeze({
+  expandEditor: () => ipcRenderer.invoke('afclip:expand-editor'),
   rasterAsset: data => ipcRenderer.invoke('afclip:asset-raster',data),
   previewOpen: mode => ipcRenderer.invoke('afclip:preview-open', mode),
   previewClose: () => ipcRenderer.invoke('afclip:preview-close'),

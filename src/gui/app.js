@@ -6,6 +6,9 @@ if (navigator.platform.startsWith('Mac')) {
   document.documentElement.style.setProperty('--titlebar-padding', '0 10px 0 80px');
 }
 const SVG = 'http://www.w3.org/2000/svg';
+// Agent-launched compact window: Program monitor and transport only, until expanded in place into the editor.
+let compact = new URLSearchParams(location.search).get('view') === 'preview' && location.hash !== '#editor', expanding = false;
+document.documentElement.classList.toggle('compact-preview', compact);
 
 // ---------------------------------------------------------------- Exact time
 const gcd = (a, b) => { a = Math.abs(a); b = Math.abs(b); while (b) [a, b] = [b, a % b]; return a || 1; };
@@ -135,7 +138,7 @@ const prefs = (() => {
   const defaults = { leftW: 250, rightW: 290, tlH: 330, trackH: 50, trackHeights: {}, snap: true, autoRender: true, renderMode: 'gpu', verification: 'quick', binView: 'grid', welcomed: false, tips: {}, marks: {}, inspCollapsed: {} };
   try { return { ...defaults, ...JSON.parse(localStorage.getItem('afclip.ui') || '{}') }; } catch { return defaults; }
 })();
-const savePrefs = () => localStorage.setItem('afclip.ui', JSON.stringify(prefs));
+const savePrefs = () => { if (!compact) localStorage.setItem('afclip.ui', JSON.stringify(prefs)); };
 function applyLayout() {
   const root = document.documentElement.style;
   root.setProperty('--left-w', `${prefs.leftW}px`); root.setProperty('--right-w', `${prefs.rightW}px`);
@@ -155,6 +158,7 @@ const playback = new window.TimelinePlayback(api, {
   time: time => {
     playF = Math.min(lastFrame(), Math.floor(time * fps() + 1e-7));
     drawPlayhead();
+    if (compact) return;
     const scroll = $('tl-scroll'), x = frameX(playF);
     if (x < scroll.scrollLeft || x > scroll.scrollLeft + scroll.clientWidth - HEAD_W - 24) scroll.scrollLeft = Math.max(0, x - 40);
   },
@@ -396,6 +400,7 @@ action('back5', { label: 'Back 5 frames', keys: ['Shift+Left'], run: () => seek(
 action('forward5', { label: 'Forward 5 frames', keys: ['Shift+Right'], run: () => seek(playF + 5, true) });
 action('toStart', { menu: 'Timeline', group: 5, label: 'Go to start', icon: 'to-start', keys: ['Home'], run: () => seek(0, true) });
 action('toEnd', { menu: 'Timeline', group: 5, label: 'Go to end', icon: 'to-end', keys: ['End'], run: () => seek(timelineEndF(), true) });
+action('expandEditor', { label: 'Open in editor', icon: 'expand', keys: ['Ctrl+E'], desc: 'Expand this preview into the full editor. The playhead stays put.', enabled: () => compact && !expanding, run: () => expandEditor() });
 
 action('zoomIn', { menu: 'View', group: 1, label: 'Zoom in', icon: 'zoom-in', keys: ['='], run: () => zoom(1.5) });
 action('zoomOut', { menu: 'View', group: 1, label: 'Zoom out', icon: 'zoom-out', keys: ['-'], run: () => zoom(1 / 1.5) });
@@ -413,6 +418,8 @@ action('welcome', { menu: 'Help', group: 2, label: 'Getting started', icon: 'hel
 
 const keymap = new Map();
 for (const a of Object.values(actions)) for (const k of a.keys) keymap.set(k, a.id);
+// Shortcuts that work in the compact preview: viewing only, no edits.
+const COMPACT_ACTIONS = new Set(['play', 'renderFrame', 'stepBack', 'stepForward', 'back5', 'forward5', 'toStart', 'toEnd', 'prevEdit', 'nextEdit', 'prevMarker', 'nextMarker', 'goIn', 'goOut', 'expandEditor']);
 
 // ---------------------------------------------------------------- Menus
 let openMenuState = null;
@@ -509,7 +516,7 @@ function openPalette() {
   const input = h('input', { placeholder: 'Type a command, or a timecode to jump to', spellcheck: 'false' });
   const list = h('div', { class: 'palette-list' });
   let items = [], active = 0;
-  const pool = Object.values(actions).filter(a => a.label && a.id !== 'save');
+  const pool = Object.values(actions).filter(a => a.label && a.id !== 'save' && a.id !== 'expandEditor');
   const refreshList = () => {
     const q = input.value.trim().toLowerCase();
     const frame = /^[+-]?[\d:;.]+f?$/.test(q) ? parseTime(q, playF) : null;
@@ -1409,6 +1416,7 @@ async function showFrame(output, info) {
 async function onJob(job, { silent = false } = {}) {
   if (!job?.id) return;
   const kind = jobKind(job), done = isDone(job.status), failed = isFailed(job.status);
+  if (compact && (kind !== 'frame' || !frameFor.has(job.id))) return;
   if (job.mode || job.config?.mode) jobModes.set(job.id, job.mode || job.config.mode);
   if (kind === 'frame') {
     if (!done && !failed) { if (!frameJobId || frameJobId === 'pending') frameJobId = job.id; drawMonitor(); return; }
@@ -1504,6 +1512,7 @@ function draw() {
   if (firstLoad) {
     const saved = prefs.marks[viewKey(p, sid)];
     if (saved) restoreView(saved); else if (p.clips.length) playF = Math.min(2 * nominal(), lastFrame());
+    if (compact) playF = 0;
   }
   // Clips inside collapsed folders cannot stay selected, whoever collapsed them.
   for (const id of [...selection]) if (!clipById(id) || hiddenTrack(clipById(id).trackId)) selection.delete(id);
@@ -1622,6 +1631,7 @@ const thumbObserver = new IntersectionObserver(items => {
 }, { root: $('media-list'), rootMargin: '120px 0px' });
 
 function drawMedia() {
+  if (compact) return;
   const list = $('media-list'), media = binMedia(), query = $('search').value.trim().toLowerCase();
   const key = JSON.stringify(project().media.map(m => [m.id, m.metadata?.library]));
   if (key !== libraryMediaKey && !libraryLoading) void refreshLibraryMedia();
@@ -1830,6 +1840,7 @@ function sourcePreparationControls() {
 }
 
 async function drawHistory() {
+  if (compact) return;
   const panel = $('history-panel');
   let points = [];
   try { points = await api.command({ command: 'checkpoints' }); } catch (error) { say(explain(error), 'error'); }
@@ -1888,7 +1899,7 @@ function drawMonitor() {
   $('native-preview').hidden = monitorView !== 'frame' || !shown?.native;
   const empty = $('stage-empty');
   empty.hidden = monitorView !== 'frame' || !!shown;
-  if (!empty.hidden) empty.replaceChildren(icon(clips().length ? 'render' : 'layers'), h('div', {}, clips().length ? h('span', {}, 'Press ', kbd('Space'), ' to play the timeline') : 'Drag media onto the timeline to start your edit'));
+  if (!empty.hidden) empty.replaceChildren(icon(clips().length ? 'render' : 'layers'), h('div', {}, clips().length ? h('span', {}, 'Press ', kbd('Space'), ' to play the timeline') : compact ? 'This timeline is empty' : 'Drag media onto the timeline to start your edit'));
   $('duration').textContent = tc(timelineEndF());
   $('duration').tip = { title: 'Sequence duration', meta: `${p.resolution.width}×${p.resolution.height} · ${fpsLabel()} fps` };
   drawPlayhead();
@@ -1904,6 +1915,7 @@ function drawPlayhead() {
   const range = $('mini-range'), hasRange = inF != null || outF != null;
   range.hidden = !hasRange;
   if (hasRange) { const s = inF ?? 0, e = (outF ?? lastFrame()) + 1; range.style.left = `${100 * s / total}%`; range.style.width = `${100 * Math.max(0, e - s) / total}%`; }
+  if (compact) return;
   const x = frameX(playF);
   $('playhead').style.left = `${x}px`;
   const head = document.querySelector('.ruler-head'); if (head) head.style.left = `${x}px`;
@@ -1992,7 +2004,7 @@ function segmented(options, value, onPick, disabled) {
 function chip(id, label, cls = '') { const a = actions[id]; return h('button', { class: `chip-button ${cls}`, dataset: { action: id }, disabled: !can(id), onclick: () => run(id), tip: { action: id } }, a.icon ? icon(a.icon, 'sm') : null, label || a.label, kbd(a.keys[0])); }
 
 function drawInspector(force = false) {
-  const p = project(); if (!p) return;
+  const p = project(); if (!p || compact) return;
   const box = $('inspector');
   if (monitorView === 'source' && source.media) {
     const key = sourceInspectorKey(), scroll = key.split('\u0001')[1] === inspectorKey.split('\u0001')[1] ? box.scrollTop : 0;
@@ -2622,7 +2634,7 @@ function drawMarkerLine(f) {
   $('tl-overlay').append(h('div', { class: 'marker-line', style: { left: `${f != null ? frameX(f) : secs(m.time) * pps}px` } }));
 }
 function drawTimeline() {
-  const p = project(); if (!p) return;
+  const p = project(); if (!p || compact) return;
   if (drag || editingTrack) { deferredDraw = true; return; }
   deferredDraw = false;
   if (fitZoom) pps = Math.max(2, (lanesWidth() - 24) / Math.max(navEndF() / fps(), 5));
@@ -3358,10 +3370,10 @@ mediaDropZone.addEventListener('drop', e => {
 });
 
 // Structured library drops resolve IDs through the service, never trust a dragged path.
-document.addEventListener('dragover', e => {if(e.dataTransfer.types.includes('application/x-afclip-library')&&editable()){e.preventDefault();e.dataTransfer.dropEffect='copy';}});
+document.addEventListener('dragover', e => {if(e.dataTransfer.types.includes('application/x-afclip-library')&&editable()&&!compact){e.preventDefault();e.dataTransfer.dropEffect='copy';}});
 document.addEventListener('drop', async e => {
   const raw=e.dataTransfer.getData('application/x-afclip-library');if(!raw)return;e.preventDefault();
-  if(!editable())return;
+  if(!editable()||compact)return;
   await perform(async()=>{
     const data=JSON.parse(raw),items=Array.isArray(data.items)?data.items:[data];
     if(!items.length||items.some(item=>!item||typeof (item.rangeId||item.assetId)!=='string'))throw new Error('Invalid library selection');
@@ -3409,7 +3421,7 @@ for (const zone of [$('tracks'), $('tl-empty')]) {
 
 // ---------------------------------------------------------------- Chrome: toolbar, transport, splitters
 function actionButton(id, iconName, cls = '') {
-  return h('button', { class: `icon-button ${cls}`, dataset: { action: id }, onclick: () => run(id), tip: { action: id } }, icon(iconName || actions[id].icon));
+  return h('button', { class: `icon-button ${cls}`, 'aria-label': actions[id].label, dataset: { action: id }, onclick: () => run(id), tip: { action: id } }, icon(iconName || actions[id].icon));
 }
 function buildChrome() {
   $('sequence-picker').onclick = openSequenceMenu;
@@ -3420,7 +3432,10 @@ function buildChrome() {
   $('transport-buttons').append(actionButton('toStart'), actionButton('prevEdit'), actionButton('stepBack'), actionButton('play', 'play', 'primary'), actionButton('stepForward'), actionButton('nextEdit'), actionButton('toEnd'), actionButton('renderFrame'), h('span', { class: 'gap' }), actionButton('markIn'), actionButton('markOut'));
   for (const [id, a] of [['undo', 'undo'], ['redo', 'redo'], ['export', 'export'], ['import', 'import'], ['add-library', 'library']]) { $(id).dataset.action = a; $(id).tip = { action: a }; $(id).onclick = () => run(a); }
   $('command-center-keys').replaceWith(kbd('Ctrl+Space'));
-  $('command-center').onclick = () => run('palette', 'key');
+  $('command-center').onclick = () => { if (!compact) run('palette', 'key'); };
+  $('command-center').tabIndex = compact ? -1 : 0;
+  $('expand-editor').dataset.action = 'expandEditor'; $('expand-editor').tip = { action: 'expandEditor' }; $('expand-editor').onclick = () => run('expandEditor');
+  $('expand-editor').hidden = !compact;
   $('command-center').tip = () => ({ title: 'Search commands', desc: 'Every action, with its shortcut. Type a timecode to jump there.', keys: 'Ctrl+Space', meta: project() ? `${project().name}\n${project().resolution.width}×${project().resolution.height} · ${fpsLabel()} fps` : null });
   $('mode-chip').onclick = () => run('softwareRender');
   for (const b of $('bin-view').children) { b.onclick = () => setBinView(b.dataset.view); b.tip = { title: b.dataset.view === 'grid' ? 'Grid view' : 'List view', keys: 'Ctrl+B' }; }
@@ -3521,6 +3536,8 @@ document.addEventListener('keydown', e => {
     if (combo === 'Escape') e.target.blur();
     if (!['Ctrl+Space', 'Ctrl+M', 'Ctrl+S', 'Ctrl+Shift+S', 'Ctrl+I'].includes(combo)) return;
   }
+  if (compact && !COMPACT_ACTIONS.has(keymap.get(combo))) return;
+  if (compact && combo === 'Enter' && e.target.closest?.('button')) return;
   if (e.altKey && !e.ctrlKey && !e.shiftKey && /^Key[A-Z]$/.test(e.code)) {
     const menu = [...$('menubar').children].find(b => b.textContent[0].toUpperCase() === e.code.slice(3));
     if (menu) { e.preventDefault(); menu.dispatchEvent(new Event('open')); openMenuState?.buttons.find(b => !b.disabled)?.classList.add('active'); return; }
@@ -3563,7 +3580,7 @@ function commitGraphicText(edit, value) {
 // Direct text editing keeps the preview alive until commit/cancel. Revisions are
 // captured at entry, not refreshed at commit, so external edits cannot be lost.
 $('native-preview').addEventListener('graphic-text-start', event => {
-  if (graphicTextEdit || (editsInFlight && !textCommit) || !editable()) return;
+  if (compact || graphicTextEdit || (editsInFlight && !textCommit) || !editable()) return;
   const {clipId, field, activate} = event.detail, clip = clipById(clipId);
   if (!clip || blockReason(clip.trackId)) return;
   clearTimeout(frameTimer); playback.pause(false);
@@ -3740,34 +3757,59 @@ api.onEvent(async event => {
       const next = event.value.inspect || event.value;
       const external = snapshot && next.project && next.project.revision !== snapshot.project.revision;
       if (next.project && next.revisions) { snapshot = next; draw(); } else await refresh();
-      if (external && prefs.autoRender) requestFrame(0);
+      if (external && (compact || prefs.autoRender)) requestFrame(0);
     }
   } catch (error) { say(explain(error), 'error'); }
 });
 
 applyLayout(); buildMenubar(); buildChrome(); idleHint();
-agents = window.AFClipAgents?.({
-  api, h, icon, kbd, dialog, closeModal, field, segmented, toast, say, report, explain, hideTip, openMenu,
-  blocked: () => !!modal || !!openMenuState, pointer: () => pointer, project, hasSelection,
-  target: agentTarget, anchor: agentAnchor, label: agentItemLabel, locate: agentLocate, context: agentContext, highlight: agentHighlight, reveal: agentReveal,
-}) || null;
-generation = window.AFClipGeneration?.({
-  api, h, icon, kbd, field, segmented, timeInput, toast, say, explain, hideTip, flashHint, hintItems, readout,
-  blocked: () => !!modal || !!openMenuState, snapshot: () => snapshot, hasSelection, editable, clips, clipsOn, clipById, trackById, clipName, clipVisual, disabledTrack, blockReason,
-  fps, fromF, toF, startF, endF, secs, tc, shortTc, frameX, laneFrame, snapFrame, snapTargets, startDrag, perform, select, togglePlay,
-  cancelDrag: onDragCancel, redraw: () => drawTimeline(), openSettings: tab => agents?.openSettings(tab),
-  deleteClip: id => { select([id]); deleteSelection(); },
-}) || null;
-refresh().then(async () => {
-  say('Connected to project');
-  if (project().media.some(m => sourceBound(m) && !m.metadata?.library)) {
+// Agent chats and generation poll and draw on the timeline, so the compact preview starts them on expand.
+function startEditorServices() {
+  agents = window.AFClipAgents?.({
+    api, h, icon, kbd, dialog, closeModal, field, segmented, toast, say, report, explain, hideTip, openMenu,
+    blocked: () => !!modal || !!openMenuState, pointer: () => pointer, project, hasSelection,
+    target: agentTarget, anchor: agentAnchor, label: agentItemLabel, locate: agentLocate, context: agentContext, highlight: agentHighlight, reveal: agentReveal,
+  }) || null;
+  generation = window.AFClipGeneration?.({
+    api, h, icon, kbd, field, segmented, timeInput, toast, say, explain, hideTip, flashHint, hintItems, readout,
+    blocked: () => !!modal || !!openMenuState, snapshot: () => snapshot, hasSelection, editable, clips, clipsOn, clipById, trackById, clipName, clipVisual, disabledTrack, blockReason,
+    fps, fromF, toF, startF, endF, secs, tc, shortTc, frameX, laneFrame, snapFrame, snapTargets, startDrag, perform, select, togglePlay,
+    cancelDrag: onDragCancel, redraw: () => drawTimeline(), openSettings: tab => agents?.openSettings(tab),
+    deleteClip: id => { select([id]); deleteSelection(); },
+  }) || null;
+}
+function syncLibraryIdentities() {
+  if (project()?.media.some(m => sourceBound(m) && !m.metadata?.library)) {
     // Older projects gain identities once; annotation reads never rewrite clips.
     void api.command({ command: 'library-sync' }).then(() => refresh()).then(refreshLibraryMedia).catch(() => {});
   }
+}
+// Main enlarges the window first, so the editor layout never renders cramped. Playback, playhead and marks carry over.
+async function expandEditor() {
+  if (!compact || expanding) return;
+  expanding = true; syncChrome();
+  try { await api.expandEditor(); }
+  catch (error) { expanding = false; syncChrome(); report(error, 'Editor not opened'); return; }
+  compact = expanding = false;
+  window.history.replaceState(null, '', '#editor');
+  document.documentElement.classList.remove('compact-preview');
+  $('expand-editor').hidden = true;
+  $('command-center').tabIndex = 0;
+  startEditorServices();
+  draw(); idleHint();
+  syncLibraryIdentities();
+  await syncEditorJobs().catch(error => say(explain(error), 'error'));
+}
+async function syncEditorJobs() {
   const state = await api.command({ command: 'status' });
   const jobs = (Array.isArray(state) ? state : state.jobs || (state.id ? [state] : [])).sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
   for (const job of jobs) await onJob(job, { silent: true });
-  if (prefs.autoRender && clips().length) requestFrame(0);
+}
+if (!compact) startEditorServices();
+refresh().then(async () => {
+  say('Connected to project');
+  if (!compact) { syncLibraryIdentities(); await syncEditorJobs(); }
+  if ((compact || prefs.autoRender) && clips().length) requestFrame(0);
   // Getting started remains available in Help; first launch has no welcome overlay.
   api.ready();
 }).catch(error => { setConnected(false, explain(error)); say(explain(error), 'error'); api.ready(); });

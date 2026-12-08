@@ -1,7 +1,7 @@
 const runtime = require('../shared/runtime.cjs');
 const lifecycle = require('../shared/lifecycle.cjs');
 const projectDialogs = require('../desktop/projects.cjs');
-const { app, BrowserWindow, Menu, ipcMain, dialog, protocol, shell, clipboard } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, dialog, protocol, shell, clipboard, screen } = require('electron');
 const { execFile } = require('node:child_process');
 const { once } = require('node:events');
 const { promisify } = require('node:util');
@@ -19,6 +19,9 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'afclip-media', privileges: { st
   { scheme: 'afclip-graphic', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } }]);
 const args = process.argv.slice(2);
 let projectDir = args[0] && !args[0].startsWith('--') ? path.resolve(args[0]) : undefined;
+let previewWindow = args.includes('--preview');
+const editorSize = {width:1460, height:940, minWidth:1080, minHeight:680};
+const workspace = () => ({role:'editor', project:projectDir, ...(previewWindow ? {preview:true} : {})});
 const option = name => { const index = args.indexOf(name); return index < 0 ? undefined : args[index + 1]; };
 let window, endpoint, streamController, captureTimer, captured = false;
 let previewSession, previewGeneration = 0;
@@ -197,7 +200,7 @@ async function capture() {
 }
 
 app.whenReady().then(async () => {
-  await lifecycle.register('editor', {busy: () => pendingRequests.size > 0 || switchingProject, close: () => app.quit(), workspace: () => ({role:'editor', project:projectDir})});
+  await lifecycle.register('editor', {busy: () => pendingRequests.size > 0 || switchingProject, close: () => app.quit(), workspace});
   const lastProjectFile = path.join(app.getPath('userData'), 'last-project.json');
   if (!projectDir) {
     try {
@@ -222,7 +225,7 @@ app.whenReady().then(async () => {
       endpoint = await connectProject(projectDir);
       break;
     } catch (error) {
-      if (!runtime.packaged || args.includes('--quit-after-capture')) throw error;
+      if (previewWindow || !runtime.packaged || args.includes('--quit-after-capture')) throw error;
       await dialog.showMessageBox({type:'error',message:'Could not open project',detail:projectDialogs.commandError(error),buttons:['OK']});
       projectDir = await projectDialogs.firstLaunch();
       if (!projectDir) {app.quit(); return;}
@@ -270,7 +273,8 @@ app.whenReady().then(async () => {
 
   // The renderer owns every shortcut, so drop Electron's default menu accelerators (reload, devtools, close).
   Menu.setApplicationMenu(null);
-  window = new BrowserWindow({ width: 1460, height: 940, minWidth: 1080, minHeight: 680, backgroundColor: '#191919', title: 'AFClip', show: false,
+  const size = previewWindow ? {width:800, height:540, minWidth:480, minHeight:300} : editorSize;
+  window = new BrowserWindow({ ...size, backgroundColor: '#191919', title: 'AFClip', show: false,
     icon: path.resolve(__dirname, '../../assets/icons', process.platform === 'win32' ? 'afclip.ico' : 'afclip.png'),
     titleBarStyle: 'hidden', titleBarOverlay: { color: '#191919', symbolColor: '#bdbdbd', height: 36 },
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true },
@@ -279,6 +283,17 @@ app.whenReady().then(async () => {
   window.webContents.on('will-navigate', event => event.preventDefault());
   window.webContents.on('console-message', details => { if (details.level === 'error' || details.level === 'warning') console.error('GUI:', details.message); });
   bindProject();
+  handle('expand-editor', async () => {
+    if (!previewWindow) return;
+    previewWindow = false;
+    const area = screen.getDisplayMatching(window.getBounds()).workArea;
+    const width = Math.min(editorSize.width, area.width), height = Math.min(editorSize.height, area.height);
+    window.setMinimumSize(Math.min(editorSize.minWidth, width), Math.min(editorSize.minHeight, height));
+    if (!window.isMaximized() && !window.isFullScreen()) {
+      window.setBounds({width, height, x:area.x + Math.floor((area.width-width)/2), y:area.y + Math.floor((area.height-height)/2)});
+    }
+    await rememberProject();
+  });
   handle('preview-open', async mode => {
     if (!['gpu', 'software'].includes(mode)) throw new Error('Invalid preview mode');
     const generation = ++previewGeneration;
@@ -423,14 +438,14 @@ app.whenReady().then(async () => {
     return result;
   });
   handle('ready', async () => { if (option('--capture')) { clearTimeout(captureTimer); captureTimer = setTimeout(() => capture().catch(console.error), Number(option('--capture-delay') || 1200)); } });
-  await window.loadFile(path.join(__dirname, 'index.html'));
+  await window.loadFile(path.join(__dirname, 'index.html'), previewWindow ? {query:{view:'preview'}} : {});
   window.show();
   let updates;
-  try {updates = require('../desktop/updates.cjs')(window, projectDir);}
+  try {updates = require('../desktop/updates.cjs')(window, workspace());}
   catch(error) {updates = {show: () => dialog.showMessageBox(window,{type:'error',message:'Updates unavailable',detail:error.message,buttons:['OK']})};}
   handle('updates', () => updates.show());
   if(process.platform==='darwin')require('../desktop/mac-setup.cjs').menu(window,updates);
-  await rememberProject();
+  if (!previewWindow) await rememberProject();
   if (process.connected) process.send({type:'project-ready'});
   if (args.includes('--dev')) require('./dev-reload.cjs')(window, () => {
     previewGeneration++; previewSession.close(); raster.close(); previewFiles.clear(); previewGraphics.graphics = {};
@@ -439,7 +454,7 @@ app.whenReady().then(async () => {
   if (option('--capture')) captureTimer = setTimeout(() => capture().catch(console.error), 45000);
 }).catch(error => {
   console.error(error.stack || error.message);
-  if (process.connected) process.send({type:'project-error', message:error.message}, () => app.exit(1));
+  if (process.connected) process.send({type:'project-error', message:projectDialogs.commandError(error)}, () => app.exit(1));
   else {
     if (!args.includes('--quit-after-capture')) dialog.showErrorBox('AFClip could not open the project', error.message);
     app.exit(1);
