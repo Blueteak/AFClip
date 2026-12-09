@@ -13,4 +13,6 @@ Run `af-clip --help` to find a command, then `af-clip help <command>` for its ar
 
 For clip placement, zoom, rotation, fit/fill or opacity, run `af-clip help transform`. It lists units, defaults and an example edit.
 
+When choosing type for a video, follow any existing brand or series style. Otherwise, take a cue from the footage itself. Let titles carry the character of that reference. For dialogue captions, use a cut that reads at phone size and at speaking pace. Carry those choices through the edit.
+
 For the shared Content Library, use `af-lib --help` and `af-lib help <command>`. Use `af-clip help library-import` to bring a library asset into the project.
