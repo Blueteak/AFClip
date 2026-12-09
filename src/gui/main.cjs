@@ -155,18 +155,25 @@ async function switchProject(destination) {
     bindProject();
     ipcBlocked = false;
     await window.loadFile(path.join(__dirname, 'index.html'));
-    watchEvents();
+    await watchEvents();
     await rememberProject();
     return { path: destination };
   } finally { ipcBlocked = false; switchingProject = false; }
 }
 
-async function watchEvents() {
+async function watchEvents(asPreview = previewWindow) {
   const controller = new AbortController();
+  const headers = { Authorization: `Bearer ${endpoint.token}` };
+  if (asPreview) headers['X-AFClip-Preview-Pid'] = String(process.pid);
+  const response = await fetch(endpoint.url + '/events', { headers, signal: controller.signal });
+  if (!response.ok) throw new Error(`Project connection returned ${response.status}`);
+  streamController?.abort();
   streamController = controller;
+  void readEvents(response, controller);
+}
+
+async function readEvents(response, controller) {
   try {
-    const response = await fetch(endpoint.url + '/events', { headers: { Authorization: `Bearer ${endpoint.token}` }, signal: controller.signal });
-    if (!response.ok) throw new Error(`Project connection returned ${response.status}`);
     const decoder = new TextDecoder();
     let pending = '';
     for await (const bytes of response.body) {
@@ -179,6 +186,12 @@ async function watchEvents() {
         const data = block.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
         if (!data) continue;
         const value = JSON.parse(data);
+        if (name === 'preview-refresh') {
+          if (!previewWindow || window.isDestroyed()) continue;
+          if (window.isMinimized()) window.restore();
+          window.show();
+          window.focus();
+        }
         allowOutputs(value);
         if (!window?.isDestroyed()) window.webContents.send('afclip:event', { type: name, value });
       }
@@ -285,6 +298,7 @@ app.whenReady().then(async () => {
   bindProject();
   handle('expand-editor', async () => {
     if (!previewWindow) return;
+    await watchEvents(false);
     previewWindow = false;
     const area = screen.getDisplayMatching(window.getBounds()).workArea;
     const width = Math.min(editorSize.width, area.width), height = Math.min(editorSize.height, area.height);
@@ -446,11 +460,11 @@ app.whenReady().then(async () => {
   handle('updates', () => updates.show());
   if(process.platform==='darwin')require('../desktop/mac-setup.cjs').menu(window,updates);
   if (!previewWindow) await rememberProject();
+  await watchEvents();
   if (process.connected) process.send({type:'project-ready'});
   if (args.includes('--dev')) require('./dev-reload.cjs')(window, () => {
     previewGeneration++; previewSession.close(); raster.close(); previewFiles.clear(); previewGraphics.graphics = {};
   });
-  watchEvents();
   if (option('--capture')) captureTimer = setTimeout(() => capture().catch(console.error), 45000);
 }).catch(error => {
   console.error(error.stack || error.message);

@@ -45,7 +45,7 @@ af-clip export /path/to/project exports/sample-first-edit.mp4 --mode gpu --wait
 
 On Macs with Apple's `/usr/bin/afclip` audio utility, use `af-clip`. From the checkout, `npm run afclip -- <command> ...` and `npm run af-clip -- <command> ...` always run the editor CLI.
 
-To show someone the current cut, run `af-clip preview "<project-dir>"`. The command opens a compact player and returns as soon as the window opens. Press Space to play or pause, drag the ruler to scrub, or choose **Open editor** to edit at the current playhead.
+To show someone the current cut, run `af-clip preview "<project-dir>"`. The command opens a compact player. Run it again to bring that project's player forward and refresh the cut at the current playhead. Press Space to play or pause, drag the ruler to scrub, or choose **Open editor** to edit at the current playhead.
 
 The example references local recordings and audio on this PC. It is not a portable media bundle. `npm run edit:example` assembles the example through engine commands when it does not already contain clips, and refuses to overwrite an existing edit. See the [prototype guide](docs/editing-prototype.md) for creating your own project, editing batches, graphics, checkpoints, GPU prerequisites and current limits.
 

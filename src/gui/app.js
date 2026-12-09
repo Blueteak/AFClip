@@ -3753,11 +3753,12 @@ api.onEvent(async event => {
     // A failed reload leaves the accepted graphic unchanged and safe to play.
     if(event.type==='graphic-error'){say(event.value.error?.message||'HTML asset reload failed','error');return;}
     if (event.type === 'job') { await onJob(event.value.job || event.value); return; }
-    if (event.type === 'change' || event.type === 'hello') {
+    const reopen = event.type === 'preview-refresh' && compact;
+    if (event.type === 'change' || event.type === 'hello' || reopen) {
       const next = event.value.inspect || event.value;
       const external = snapshot && next.project && next.project.revision !== snapshot.project.revision;
       if (next.project && next.revisions) { snapshot = next; draw(); } else await refresh();
-      if (external && (compact || prefs.autoRender)) requestFrame(0);
+      if (reopen || (external && (compact || prefs.autoRender))) requestFrame(0);
     }
   } catch (error) { say(explain(error), 'error'); }
 });

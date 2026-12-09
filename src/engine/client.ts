@@ -12,7 +12,7 @@ export type Endpoint={url:string;token:string;pid:number;projectDir:string};
 export function request(endpoint:Endpoint,route:string,body?:any):Promise<any>{
  return new Promise((resolve,reject)=>{
   const data=body?JSON.stringify(body):undefined;
-  const req=http.request(endpoint.url+route,{method:body?'POST':'GET',headers:{Authorization:`Bearer ${endpoint.token}`,...(data?{'Content-Type':'application/json','Content-Length':Buffer.byteLength(data)}:{})},signal:body?.command==='collect'?undefined:AbortSignal.timeout(30000)},res=>{
+  const req=http.request(endpoint.url+route,{method:body?'POST':'GET',headers:{Authorization:`Bearer ${endpoint.token}`,...(data?{'Content-Type':'application/json','Content-Length':Buffer.byteLength(data)}:{})},signal:body?.command==='collect'?undefined:AbortSignal.timeout(body?.command==='preview'?50000:30000)},res=>{
    res.setEncoding('utf8');let text='';
    res.on('data',chunk=>{text+=chunk;});res.on('error',reject);
    res.on('end',()=>{try{const result=JSON.parse(text);if(!result.ok)throw new EngineError(result.error.code,result.error.message,result.error.details);resolve(result.result);}catch(e){reject(e);}});
