@@ -136,15 +136,15 @@ case 'generation-start':{
  break;
 }
 case 'folders':case 'folder-create':case 'folder-set':case 'folder-members':case 'folder-move':case 'folder-remove':r=await folderCommand(ep,command,positionals[0],options);break;case 'asset-builtin':case 'asset-duplicate':r=await request(ep,'/command',{command,name:positionals[0],assetId:positionals[0]});break;case 'text-fields':r=await request(ep,'/command',{command:'text-fields',clipId:positionals[0]});break;
-case 'params':{assert(positionals[0],'Clip or transition ID required');r=await request(ep,'/command',{command:'params',id:positionals[0],effect:options.effect,full:fullOutput,at:options.at===undefined?undefined:String(options.at).split(',').map(v=>/^-?\d+(\.\d+)?$/.test(v.trim())?Number(v):v.trim())});break;}
+case 'params':{assert(positionals[0],'Clip or transition ID required');r=await request(ep,'/command',{command:'params',id:positionals[0],group:options.group,effect:options.effect,full:fullOutput,at:options.at===undefined?undefined:String(options.at).split(',').map(v=>/^-?\d+(\.\d+)?$/.test(v.trim())?Number(v):v.trim())});break;}
 case 'param-set':{
  assert(positionals[0],'Clip or transition ID required');
  const ops:any[]=positionals.slice(1).map(arg=>{const i=arg.indexOf('=');assert(i>0,'Use name=value, --ops JSON or --file ops.json');return {param:arg.slice(0,i),set:arg.slice(i+1)};});
  if(options.ops!==undefined)ops.push(...[JSON.parse(String(options.ops))].flat());
  if(options.file!==undefined)ops.push(...[JSON.parse(fs.readFileSync(path.resolve(String(options.file)),'utf8'))].flat());
  assert(ops.length,'Supply name=value, --ops JSON or --file ops.json');
- const info=options.revision===undefined?await request(ep,'/command',{command:'params',id:positionals[0],effect:options.effect}):{};
- r=await request(ep,'/command',{command:'param-edit',id:positionals[0],effect:options.effect,ops,revision:options.revision===undefined?info.revision:Number(options.revision),mediaRevision:options['media-revision']===undefined?info.mediaRevision:Number(options['media-revision'])});
+ const info=options.revision===undefined?await request(ep,'/command',{command:'params',id:positionals[0],group:options.group,effect:options.effect}):{};
+ r=await request(ep,'/command',{command:'param-edit',id:positionals[0],group:options.group,effect:options.effect,ops,revision:options.revision===undefined?info.revision:Number(options.revision),mediaRevision:options['media-revision']===undefined?info.mediaRevision:Number(options['media-revision'])});
  // params summarizes the edited values; the raw object stays available with --full.
  if(!fullOutput&&r?.changes){for(const key of ['clips','transitions']){const rest=(r.changes[key]||[]).filter((o:any)=>o.id!==positionals[0]);if(rest.length)r.changes[key]=rest;else delete r.changes[key];}if(!Object.keys(r.changes).length)delete r.changes;}
  break;}

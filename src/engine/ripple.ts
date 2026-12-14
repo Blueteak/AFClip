@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {add, sub, mul, cmp, time, assert, ZERO} from '../shared/project.ts';
+import {trimStart, add, sub, mul, cmp, time, assert, ZERO} from '../shared/project.ts';
 import type {Project, Clip, Time} from '../shared/project.ts';
 
 // The caller commits this complete plan as one edit. Derived source times need
@@ -31,7 +31,7 @@ export function rippleOperations(project:Project, start:Time, end:Time) {
   }
   if(right){
    const duration=sub(finish,end), id=left?`clip_${randomUUID().replaceAll('-','')}`:clip.id;
-   last={...clip,id,start,sourceIn:add(clip.sourceIn,mul(sub(end,clip.start),clip.speed)),duration,fadeIn:ZERO,fadeOut:min(clip.fadeOut,duration)};
+   last={...clip,id,start,...trimStart(clip,sub(end,clip.start)),duration,fadeIn:ZERO,fadeOut:min(clip.fadeOut,duration)};
    if(left){newIds.push(id);if(clip.linkId){if(!rightLinks.has(clip.linkId))rightLinks.set(clip.linkId,`link_${randomUUID().replaceAll('-','')}`);last.linkId=rightLinks.get(clip.linkId);}}
    put('clips',last);first||=last;
   }

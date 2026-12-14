@@ -131,8 +131,12 @@ effects receive one image; content receives none. Transition time is elapsed tim
 within its window. Effect/content time is source time. Effect progress describes
 the clip's local position, clamped to 0 to 1. Each render resets the random sequence.
 
-Inputs already include clip fit, transforms, opacity and fades, and all preceding
-effects. They have project dimensions and preserve transparency. They support
+By default, inputs include fit, transforms, opacity, fades and preceding effects
+at project dimensions. A clip effect with `"space":"source"` receives the original
+decoded image before any crop, with `width` and `height` matching its input. Return
+a canvas of that size to keep the original pixel grid. The next source effect
+receives that result. Original frames bypass scrub proxies for these effects.
+Inputs preserve transparency and support
 Canvas2D and WebGL texture upload. The host releases inputs when the render
 finishes: draw them immediately, or make your own copy if necessary. Derive each
 frame from the supplied values; playback may skip requests, and scrubbing may
@@ -156,9 +160,47 @@ Import dependencies during authoring rather than fetching them during rendering.
 
 ## Timeline and rendering rules
 
-The composition order is clip fit/transforms/fades, ordered clip effects,
-transition, then track composition. Other tracks remain independent. A future
-nested scene can become an input without changing the image contract.
+The host runs source effects, crops and fits the picture, applies output
+transforms and fades, runs output effects, then transitions and track composition.
+List order applies within each space. The Input selector changes an effect's
+space. Existing effects default to `output`.
+
+### Follow a subject from landscape into 9:16
+
+Create a portrait project and insert the landscape video. In the example below,
+replace `MEDIA` and `C` with the returned media and clip IDs. The subject moves
+from 20% to 80% across the original. The punch-in peaks halfway through the shot.
+
+```powershell
+af-clip create P --width 1080 --height 1920
+af-clip import P match.mp4
+af-clip source-insert P MEDIA --at 0
+af-clip param-set P C --group transform fit=fill --ops '[{"param":"cropX","curve":[[0,0.2,"ease-in-out"],["100%",0.8]]},{"param":"zoom","curve":[[0,1],["50%",1.5],["100%",1]]}]'
+af-clip preview P
+```
+
+Adjust Crop X, Crop Y and Zoom in Transform. Coordinates run from 0 to 1 across
+the full source with the origin at top left. The crop window stops at the edges.
+Position X/Y move the resulting picture in project pixels. Scale and rotation
+act about its center. Opacity multiplies the fades. All eight numeric controls
+use the same keyframe and easing editor as asset parameters.
+
+### Source time and sound
+
+`af-clip help animation` shows how to set a speed ramp. The Timing group's
+`rate` multiplies base speed. Its integral advances the source clock. A zero
+rate holds the current source frame and its keys. Speed keys use elapsed clip
+time scaled by base speed plus `rateOffset`, so splitting or trimming a ramp
+keeps its easing. Use `params P C --group timing --at '0,50%,100%'` to inspect
+source seconds. A ramp keeps the timeline duration fixed. Shorten the clip
+first if it would run out of source.
+
+`af-clip help audio` covers clip effects, automation and ducking. Speed changes
+also change pitch. Audio effects update the mix on commit. The source LUFS
+setting adjusts the decoded input before effects, with a -1 dBTP peak ceiling
+at that stage. Very short or silent selections may have no measurable loudness.
+Use an audio-only review to measure the resulting mix. Delay and room tails
+stop at the clip boundary.
 
 The host uses real footage beyond a trim while available, then holds the first
 or last source frame. The cut and project duration stay fixed. A transition must
@@ -168,7 +210,7 @@ original edit, independently of the visual asset.
 
 Transition records store `assetId`, `params`, `seed`, and `audio` alongside the
 existing clip references, duration and alignment. Clip `effects` is an ordered
-array of `{id, assetId, params, seed, paramSpan?}`; content clips keep their own
+array of `{id, assetId, params, seed, paramSpan?, space?}`; content clips keep their own
 `params`. Use ordinary revision-checked `apply`
 batches to edit them. Asset usage includes effect/transition references for
 conflict detection, track locks and deletion validation.

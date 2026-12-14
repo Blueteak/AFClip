@@ -3,7 +3,7 @@ import {assert, cmp} from '../shared/project.ts';
 import type {Project} from '../shared/project.ts';
 
 const uid=(kind:string)=>`${kind}_${randomUUID().replaceAll('-','')}`;
-const timing=['start','duration','sourceIn','speed'];
+const timing=['start','duration','sourceIn','speed','rateOffset','timing'];
 const put=(collection:string,value:any)=>({op:'put',collection,value});
 
 export function audioOperations(project:Project, op:any) {
@@ -18,9 +18,9 @@ export function audioOperations(project:Project, op:any) {
  assert(!clip.stream&&!clip.linkId,'Audio is already detached');
  assert(!project.transitions.some(t=>t.fromClipId===clip.id||t.toClipId===clip.id),'Remove the clip’s dissolves before detaching audio');
  const trackId=uid('track'), id=uid('clip'), linkId=uid('link');
- const {transform,...audio}=clip, sourceTrack=project.tracks.find(t=>t.id===clip.trackId)!;
+ const {transform,effects,...audio}=clip, sourceTrack=project.tracks.find(t=>t.id===clip.trackId)!;
  const operations:any[]=[put('tracks',{id:trackId,name:`${clip.name||'Clip'} audio`,disabled:sourceTrack.disabled,locked:false,...(sourceTrack.folderId?{folderId:sourceTrack.folderId}:{})}),
-  put('clips',{id:clip.id,stream:'video',linkId}),
+  put('clips',{id:clip.id,stream:'video',linkId,...(clip.audio?{audio:{}}:{})}),
   put('clips',{...audio,id,trackId,name:`${clip.name||'Clip'} audio`,stream:'audio',linkId})];
  if(sourceTrack.folderId){const order=project.tracks.map(t=>t.id);order.splice(order.indexOf(sourceTrack.id),0,trackId);operations.push({op:'reorder-tracks',trackIds:order});}
  return operations;
@@ -37,7 +37,7 @@ export function linkedOperations(project:Project, operations:any[]) {
   if(!clip?.linkId)continue;
   for(const key of timing)if(op.value[key]!==undefined) {
    const patch=updates.get(clip.linkId)||{};
-   assert(patch[key]===undefined||cmp(patch[key],op.value[key])===0,'Linked clips require matching timing edits',{linkId:clip.linkId,field:key});
+   assert(patch[key]===undefined||(key==='timing'?JSON.stringify(patch[key])===JSON.stringify(op.value[key]):cmp(patch[key],op.value[key])===0),'Linked clips require matching timing edits',{linkId:clip.linkId,field:key});
    patch[key]=op.value[key];updates.set(clip.linkId,patch);
   }
  }

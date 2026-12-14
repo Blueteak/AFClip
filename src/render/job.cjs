@@ -7,6 +7,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const { performance } = require('node:perf_hooks');
 const ffmpeg = require('ffmpeg-static'), ffprobe = require('../shared/ffprobe.cjs');
 const { compile, seconds, automationPoints, automationExpression } = require('./timeline.cjs');
+const { renderClip, raw } = require('./clip-audio.cjs');
 const { getFrameIndex, decodeFrameTimestamps } = require('./frame-index.cjs');
 const { verifyOutput } = require('./verify.cjs');
 const { reviewSize, reviewFilter, reviewDimensions } = require('../shared/review-image.cjs');
@@ -23,16 +24,40 @@ async function run(name, binary, args, capture = false, forward = false) {
     const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE;
     const child = spawn(binary, args, { windowsHide: true, env, stdio: ['ignore', 'pipe', 'pipe'] }); children.add(child);
     const log = fs.createWriteStream(path.join(work, `${name}.log`)); const chunks = []; let bytes = 0;
+    let meter = '';
+    if (name === 'loudness') child.stderr.on('data', b => { meter=(meter+b).slice(-8192); });
     child.stderr.pipe(log); if (forward) child.stdout.pipe(process.stdout, { end: false });
     else child.stdout.on('data', b => { if (capture) { bytes += b.length; if (bytes > 128 * 1024 * 1024) { kill(child); reject(new Error('Media index exceeds the worker metadata limit')); } else chunks.push(b); } });
     child.on('error', e => { children.delete(child); log.end(); reject(e); });
-    child.on('close', code => { children.delete(child); log.end(); if (cancelled) reject(Object.assign(new Error('Render cancelled'), { code: 'CANCELLED' })); else if (code !== 0) reject(new Error(`${name} exited ${code}. See ${path.join(work, `${name}.log`)}`)); else resolve(Buffer.concat(chunks)); });
+    child.on('close', code => { children.delete(child); log.end(); if (cancelled) reject(Object.assign(new Error('Render cancelled'), { code: 'CANCELLED' })); else if (code !== 0) reject(new Error(`${name} exited ${code}. See ${path.join(work, `${name}.log`)}`)); else resolve(name === 'loudness' ? meter : Buffer.concat(chunks)); });
   });
 }
+async function measure(inputs) {
+  const log = await run('loudness',ffmpeg,['-hide_banner','-nostats',...inputs,'-af','loudnorm=print_format=json','-f','null','-']);
+  const report = JSON.parse(log.slice(log.lastIndexOf('{'),log.lastIndexOf('}')+1));
+  const reading = s => Number.isFinite(Number(s)) ? Number(s) : null;
+  return {integratedLUFS:reading(report.input_i),truePeakDbTP:reading(report.input_tp)};
+}
 async function audioMix(plan, begin, end, output = path.join(work, 'audio.wav')) {
-  const args = ['-hide_banner', '-y'], filters = [], names = []; let n = 0;
+  const args = ['-hide_banner', '-y'], filters = [], names = [], voices = [], beds = [];
+  const duck = plan.clips.some(c=>c.audio?.mix==='voice') && plan.clips.some(c=>c.audio?.mix==='duck');
+  const requested = begin;
+  if (duck) begin=0; // preserve sidechain attack and release across review boundaries
+  let n = 0, inRange = 0;
   for (const c of plan.clips) {
     if (c.stream === 'video' || !c.media.metadata.hasAudio || c.mute || c.volume === 0 || c.visibleEnd <= begin || c.visibleStart >= end) continue;
+    if (c.visibleEnd > requested) inRange++;
+    const label = `a${n}`, name=`[${label}]`;
+    if (c.timing?.rate !== undefined || Object.keys(c.audio||{}).length) {
+      const start=Math.max(begin,c.visibleStart), finish=Math.min(end,c.visibleEnd);
+      const file=path.join(work,`clip-${n}.f32`);
+      await renderClip(c,path.resolve(config.projectDir,c.media.path),path.join(work,'decoded.f32'),file,finish,
+        {run,ffmpeg,measure,cancelCheck});
+      args.push(...raw,'-ss',String(start-c.visibleStart),'-i',file);
+      filters.push(`[${n}:a:0]asetpts=PTS-STARTPTS,adelay=${Math.round((start-begin)*48000)}S:all=1${name}`);
+      (c.audio?.mix==='voice'?voices:c.audio?.mix==='duck'?beds:names).push(name);
+      n++; continue;
+    }
     const start = Math.max(begin,c.visibleStart,c.start-c.sourceIn/c.speed), finish = Math.min(end,c.visibleEnd,c.start+(seconds(c.media.duration)-c.sourceIn)/c.speed), length = finish-start;
     if(length<=0)continue;
     const source = c.sourceIn + (start - c.start) * c.speed;
@@ -43,19 +68,25 @@ async function audioMix(plan, begin, end, output = path.join(work, 'audio.wav'))
     if (c.fadeIn) terms.push(ease(`${local}/${c.fadeIn}`));
     if (c.fadeOut) terms.push(ease(`(${c.duration}-${local})/${c.fadeOut}`));
     for (const tr of c.transitions) if(tr.audio==='cut')terms.push(tr.side==='in'?`gte(t+${start},${tr.cut})`:`lt(t+${start},${tr.cut})`);else terms.push(tr.side === 'in' ? `max(0,min(1,(t+${start - tr.start})/${tr.duration}))` : `max(0,min(1,(${tr.end - start}-t)/${tr.duration}))`);
-    const label = `a${n}`;
     // Normalize layout before aeval; the bundled FFmpeg can crash on mono c=same.
     const gain = c.volumePoints?.length ? `aformat=channel_layouts=stereo,aeval='val(ch)*(${terms.join('*')})':c=same` : `volume='${terms.join('*')}':eval=frame`;
     filters.push(`[${n}:a:0]aresample=48000,asetrate=${Math.round(48000 * c.speed)},aresample=48000,atrim=duration=${length},asetpts=PTS-STARTPTS,${gain},adelay=${Math.round((start - begin) * 48000)}S:all=1[${label}]`);
     names.push(`[${label}]`); n++;
   }
-  if (!n) await run('audio', ffmpeg, ['-hide_banner', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', String(end - begin), '-c:a', 'pcm_s16le', output]);
+  const trim=`apad,atrim=duration=${end-begin}`;
+  if (voices.length && beds.length) {
+    filters.push(`${voices.join('')}amix=inputs=${voices.length}:normalize=0,${trim},asplit[voice][key]`,
+      `${beds.join('')}amix=inputs=${beds.length}:normalize=0,${trim}[bed]`,
+      '[bed][key]sidechaincompress=threshold=0.025:ratio=6:attack=12:release=240[ducked]');
+    names.push('[voice]','[ducked]');
+  } else names.push(...voices,...beds);
+  if (!n) await run('audio', ffmpeg, ['-hide_banner', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', String(end - requested), '-c:a', 'pcm_s16le', output]);
   else {
-    filters.push(`${names.join('')}amix=inputs=${n}:normalize=0:duration=longest,apad,atrim=duration=${end - begin},alimiter=limit=0.95:level=0:latency=1[mix]`);
+    filters.push(`${names.join('')}amix=inputs=${names.length}:normalize=0:duration=longest,${trim},alimiter=limit=0.95:level=0:latency=1,atrim=start=${requested-begin},asetpts=PTS-STARTPTS[mix]`);
     const filterFile = path.join(work, 'audio-filter.txt'); fs.writeFileSync(filterFile, filters.join(';'));
     await run('audio', ffmpeg, [...args, '-filter_complex_script', filterFile, '-map', '[mix]', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', output]);
   }
-  return { output, clips: n };
+  return { output, clips: inRange };
 }
 async function main() {
   await lifecycle.register(config.kind === 'preview' || config.kind === 'preview-audio' ? 'preview' : 'render', {busy: () => !['preview','preview-audio'].includes(config.kind), close: () => {cancelled=true; fs.writeFileSync(config.cancelFile,''); for (const child of children) kill(child);}});
@@ -74,8 +105,9 @@ async function main() {
   partial = path.join(path.dirname(config.output), `.${path.basename(config.output)}.${config.jobId}.partial${path.extname(config.output)}`);
   if (config.reviewMode === 'audio') {
     const audio = await audioMix(plan, begin, end, partial);
+    const loudness=await measure(['-i',partial]);
     cancelCheck(); fs.renameSync(partial, config.output); partial = null;
-    emit({ type: 'complete', output: config.output, duration: end - begin, stats: { audioClips: audio.clips, wallMs: performance.now() - started } });
+    emit({ type: 'complete', output: config.output, duration: end - begin, stats: { audioClips: audio.clips, loudness, wallMs: performance.now() - started } });
     return;
   }
   // The compositor scales its project-sized stage to the capture viewport.
@@ -221,7 +253,8 @@ async function main() {
 function cleanIntermediates() {
   // All targets are fixed children of this job's resolved render directory.
   const root = path.resolve(work);
-  for (const name of ['audio.wav', 'video.h264', 'review-original.png', 'graphics', 'profile']) {
+  const pcm=fs.existsSync(root)?fs.readdirSync(root).filter(name=>/^clip-\d+\.f32$/.test(name)):[];
+  for (const name of [...pcm,'decoded.f32','audio.wav', 'video.h264', 'review-original.png', 'graphics', 'profile']) {
     const target = path.resolve(root, name);
     if (!target.startsWith(root + path.sep)) continue;
     try { fs.rmSync(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); }

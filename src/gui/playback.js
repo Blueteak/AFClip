@@ -60,7 +60,7 @@ class TimelinePlayback {
       media: project.media.filter(m => pictureMedia.has(m.id)),
       tracks: project.tracks.filter(t => pictureTracks.has(t.id)).map(t => ({ id: t.id, disabled: t.disabled || !!folderById.get(t.folderId)?.disabled })),
       transitions: visualTransitions,
-      clips: pictureClips.map(c => ({ ...c, linkId: undefined, volume: 1, mute: false, volumePoints: [], fadeIn: 0, fadeOut: 0 })),
+      clips: pictureClips.map(c => ({ ...c, linkId: undefined, audio: undefined, volume: 1, mute: false, volumePoints: [], fadeIn: 0, fadeOut: 0 })),
     }, (key, value) => {
       if (key === 'revision' || key === 'relationshipRevisions') return undefined;
       // Engine patches and undo can reorder keys without changing the picture.
@@ -73,7 +73,7 @@ class TimelinePlayback {
     const audioKey = JSON.stringify({ duration: plan.duration, clips: plan.clips
       .filter(c => c.stream !== 'video' && c.media.metadata.hasAudio && !c.mute && c.volume !== 0)
       .map(c => ({ id: c.id, media: c.media, start: c.start, duration: c.duration,
-        sourceIn: c.sourceIn, speed: c.speed, visibleStart: c.visibleStart, visibleEnd: c.visibleEnd,
+        sourceIn: c.sourceIn, speed: c.speed, timing: c.timing, rateOffset: c.rateOffset, audio: c.audio, visibleStart: c.visibleStart, visibleEnd: c.visibleEnd,
         volume: c.volume ?? 1, volumePoints: c.volumePoints || [], fadeIn: c.fadeIn, fadeOut: c.fadeOut,
         transitions: c.transitions.map(t => ({ audio: t.audio, side: t.side, start: t.start, end: t.end, duration: t.duration, cut: t.cut })),
       })).sort((a, b) => a.id.localeCompare(b.id)) }, (key, value) =>
@@ -128,6 +128,7 @@ class TimelinePlayback {
       const project = this.native.setup.project;
       const preview = !draft ? project : { ...project,
         clips: project.clips.map(c => c.id !== draft.id || draft.kind === 'transition' ? c
+          : Object.hasOwn(window.AFClipAssetSchema.groups, draft.kind) ? { ...c, [draft.kind]: draft.params }
           : draft.kind === 'effect' ? { ...c, effects: c.effects.map(e => e.id === draft.effect ? { ...e, params: draft.params } : e) }
           : { ...c, params: draft.params }),
         transitions: project.transitions.map(t => draft.kind === 'transition' && t.id === draft.id ? { ...t, params: draft.params } : t),
@@ -140,33 +141,6 @@ class TimelinePlayback {
       this.picture = null;
       this.previewPicture();
     } catch (error) { if (version === this.paramPreviewVersion) this.fail(error); }
-  }
-  async previewTransform(clipId, key, value, expected) {
-    this.transformDrafts ||= new Map();
-    const draft = this.transformDrafts.get(clipId) || {};
-    if (expected !== undefined && draft[key] !== expected && draft[key] !== undefined) return;
-    if (value === undefined) delete draft[key]; else draft[key] = value;
-    if (Object.keys(draft).length) this.transformDrafts.set(clipId, draft);
-    else this.transformDrafts.delete(clipId);
-    const version = this.transformPreviewVersion = (this.transformPreviewVersion || 0) + 1;
-    this.pause(false);
-    try {
-      await this.ensure();
-      if (version !== this.transformPreviewVersion || !this.native) return;
-      const project = this.native.setup.project;
-      // Preview a draft through the normal compositor; only the final value is
-      // sent to the engine, keeping each gesture a single undoable edit.
-      this.native.setup.plan = window.AFClipTimeline.compile({ ...project,
-        clips: project.clips.map(c => this.transformDrafts.has(c.id)
-          ? { ...c, transform: { ...c.transform, ...this.transformDrafts.get(c.id) } } : c),
-      });
-      for (const clip of this.native.setup.plan.clips) {
-        const entry = this.native.entries.get(clip.id);
-        if (entry) entry.clip = clip;
-      }
-      this.picture = null;
-      this.previewPicture();
-    } catch (error) { if (version === this.transformPreviewVersion) this.fail(error); }
   }
   async ensure() {
     if (this.ready) return;

@@ -828,9 +828,16 @@ function fadeClamp(c, duration) {
   return out;
 }
 
+const { sourceAt, localAt } = window.AFClipTimeline;
+const sourceFraction = (c, local) => c.timing?.rate === undefined
+  ? fadd(c.sourceIn, fmul(local, c.speed)) : frac(Math.round(sourceAt(c, secs(local)) * 1e9), 1e9);
+function trimmedSource(c, local) {
+  return { sourceIn: sourceFraction(c, local), ...(c.timing?.rate !== undefined
+    ? { rateOffset: fadd(c.rateOffset || ZERO, fmul(local, c.speed)) } : {}) };
+}
 function splitOps(c, f) {
   const id = uid('clip'), cut = fromF(f), head = fsub(cut, c.start), tail = fsub(endOf(c), cut);
-  const right = { ...strip(c), id, name: c.name, start: cut, duration: tail, sourceIn: fadd(c.sourceIn, fmul(head, c.speed)), fadeIn: ZERO, fadeOut: fmin(c.fadeOut, tail) };
+  const right = { ...strip(c), id, name: c.name, start: cut, duration: tail, ...trimmedSource(c, head), fadeIn: ZERO, fadeOut: fmin(c.fadeOut, tail) };
   const ops = [put('clips', { id: c.id, duration: head, fadeOut: ZERO, fadeIn: fmin(c.fadeIn, head) }), put('clips', right)];
   for (const t of transitions().filter(t => t.fromClipId === c.id)) ops.push(put('transitions', { id: t.id, fromClipId: id }));
   return { ops, pre: { [`clip:${id}`]: 0 }, id };
@@ -2093,37 +2100,23 @@ function drawClipInspector(box, c) {
   const fadeFields = (inTip, outTip) => [
     field('Fade in', timeInput(toF(c.fadeIn), f => putClip({ fadeIn: fromF(f) }, `Fade in ${shortTc(f)}`), { max: durF, disabled: locked || pending }), { tip: inTip }),
     field('Fade out', timeInput(toF(c.fadeOut), f => putClip({ fadeOut: fromF(f) }, `Fade out ${shortTc(f)}`), { max: durF, disabled: locked || pending }), { tip: outTip })];
-  const maxDur = sourceBound(m) ? Math.floor((secs(m.duration) - secs(c.sourceIn)) / speed * fps() + 1e-6) : undefined;
+  const limit = sourceBound(m) ? localAt(c, secs(m.duration), true) : Infinity;
+  const maxDur = Number.isFinite(limit) ? Math.floor(limit * fps() + 1e-6) : undefined;
   const timing = collapsibleSection('Timing', [],
     field('Start', timeInput(startF(c), f => putClip({ start: fromF(f) }, `Start ${tc(f)}`), { disabled: timingLocked }), { tip: 'Where the clip begins on the timeline.' }),
     field('Duration', timeInput(durF, f => { const d = fromF(f); putClip(fresh => ({ duration: d, ...fadeClamp(fresh, d) }), `Duration ${shortTc(f)}`); }, { min: 1, max: maxDur, disabled: timingLocked || pending }), { tip: 'Length on the timeline. Speed stays the same, so this trims or extends the source.' }),
-    ...(m?.kind === 'image' ? [] : [field('Source in', timeInput(toF(c.sourceIn), f => putClip({ sourceIn: fromF(f) }, `Source in ${tc(f)}`), { disabled: timingLocked || pending, max: sourceBound(m) ? Math.floor((secs(m.duration) - secs(c.duration) * speed) * fps() + 1e-6) : undefined }), { tip: 'The first source frame used, measured in the source media.' }),
+    ...(m?.kind === 'image' ? [] : [field('Source in', timeInput(toF(c.sourceIn), f => putClip({ sourceIn: fromF(f) }, `Source in ${tc(f)}`), { disabled: timingLocked || pending, max: sourceBound(m) ? Math.floor((secs(m.duration) - (sourceAt(c, secs(c.duration)) - secs(c.sourceIn))) * fps() + 1e-6) : undefined }), { tip: 'The first source frame used, measured in the source media.' }),
       field('Speed', plainNumber(speed * 100, 1, v => {
         const next = frac(Math.round(v * 10), 1000), dur = Math.max(1, Math.floor(durF * speed / secs(next) + 1e-6));
         putClip(fresh => ({ speed: next, duration: fromF(dur), ...fadeClamp(fresh, fromF(dur)) }), `Speed ${pct(secs(next))}`);
       }, { min: 1, max: 1600, step: 1, big: 10, disabled: timingLocked || pending }), { unit: '%', tip: 'Keeps the same source section and changes duration to match. Audio pitch follows speed. Shift-dragging a clip edge does the same on the timeline.' })]));
+  if (!pending) drawParams(timing, paramTarget('timing', c), timingLocked);
   box.append(timing);
 
   if (clipVisual(c)) {
-    const t = c.transform || {}, setT = (k, v, message) => putClip(fresh => ({ transform: { ...(fresh.transform || {}), [k]: v } }), message)
-      .finally(() => playback.previewTransform(c.id, k, undefined, v));
-    const live = (key, factor = 1) => v => {
-      clearTimeout(frameTimer);
-      playback.previewTransform(c.id, key, v === undefined ? undefined : v * factor);
-    };
-    const position = (key, label, tip) => {
-      const input = plainNumber(t[key] ?? 0, 0, v => setT(key, v, `${label} ${v}`), { disabled: locked, onPreview: live(key) });
-      input.setAttribute('aria-label', `Position ${label}`);
-      return h('div', { class: 'field-value' }, fieldLabel(label, input, tip), input);
-    };
-    box.append(collapsibleSection('Transform', [],
-      field('Position', h('div', { class: 'field-pair' },
-        position('x', 'X', 'Horizontal offset in pixels from the centered layout.'),
-        position('y', 'Y', 'Vertical offset in pixels from the centered layout.'))),
-      field('Scale', plainNumber((t.scale ?? 1) * 100, 1, v => setT('scale', v / 100, `Scale ${v}%`), { min: 1, max: 1000, disabled: locked, onPreview: live('scale', .01) }), { unit: '%' }),
-      field('Rotation', plainNumber(t.rotation ?? 0, 1, v => setT('rotation', v, `Rotation ${v}°`), { step: 1, big: 15, disabled: locked, onPreview: live('rotation') }), { unit: '°' }),
-      field('Opacity', plainNumber((t.opacity ?? 1) * 100, 0, v => setT('opacity', v / 100, `Opacity ${v}%`), { min: 0, max: 100, disabled: locked, onPreview: live('opacity', .01) }), { unit: '%' }),
-      field('Framing', segmented([['fit', 'Fit', 'Show the whole picture, letterboxing if needed.'], ['fill', 'Fill', 'Cover the frame and crop the excess.']], t.fit || 'fit', v => setT('fit', v, v === 'fill' ? 'Fill frame' : 'Fit frame'), locked), { tip: 'Shift+F toggles.' })));
+    const section = collapsibleSection('Transform');
+    drawParams(section, paramTarget('transform', c), locked);
+    box.append(section);
   }
 
   if (clipHasAudio(c)) box.append(collapsibleSection('Audio', [h('span', { class: 'tab-spacer' }),
@@ -2131,6 +2124,11 @@ function drawClipInspector(box, c) {
     field('Volume', numberInput({ value: c.volume <= 0 ? -60 : Math.max(-60, 20 * Math.log10(c.volume)), format: v => v <= -60 ? '-∞' : v.toFixed(1), parse: t => /^-?\s*(inf|∞)/i.test(String(t).trim()) ? -60 : Number.isFinite(Number(t)) && String(t).trim() !== '' ? Number(t) : null, step: .5, big: 3, min: -60, max: 24, disabled: locked,
       onCommit: db => putClip({ volume: db <= -60 ? 0 : Math.min(16, 10 ** (db / 20)) }, `Volume ${db <= -60 ? '-∞' : db.toFixed(1)} dB`) }), { unit: 'dB', tip: '0 dB is the source level. Type -inf to silence.' }),
     ...(clipVisual(c) ? [] : fadeFields('Ramps sound up from silence at the clip start.', 'Ramps down to silence at the clip end.'))));
+  if (clipHasAudio(c) && !pending) {
+    const effects = collapsibleSection('Audio effects');
+    drawParams(effects, paramTarget('audio', c), locked);
+    box.append(effects);
+  }
   const fadeOn = clipVisual(c) && (secs(c.fadeIn) > 0 || secs(c.fadeOut) > 0), sound = clipHasAudio(c) ? ' Also fades this clip’s sound; detach audio to fade it separately.' : '';
   if (fadeOn) {
     const removeFade = () => putClip({ fadeIn: ZERO, fadeOut: ZERO }, 'Fade removed');
@@ -2188,7 +2186,9 @@ function paramFields(m) {
   return out;
 }
 function paramTarget(kind, owner, instance = owner) {
-  const transition = kind === 'transition', m = mediaById(kind === 'clip' ? owner.mediaId : instance.assetId);
+  const native = Object.hasOwn(PS.groups, kind);
+  if (native) instance = { params: owner[kind] };
+  const transition = kind === 'transition', m = mediaById(native || kind === 'clip' ? owner.mediaId : instance.assetId);
   let s0, durF, toX, xs, spanT;
   if (transition) {
     const b = clipById(owner.toClipId), before = owner.alignment === 'start' ? ZERO : owner.alignment === 'end' ? owner.duration : fmul(owner.duration, frac(1, 2));
@@ -2198,23 +2198,25 @@ function paramTarget(kind, owner, instance = owner) {
     spanT = [ZERO, ONE];
   } else {
     s0 = startF(owner); durF = endF(owner) - s0;
-    toX = f => fadd(owner.sourceIn, fmul(fromF(f), owner.speed));
-    xs = lf => secs(owner.sourceIn) + lf / fps() * secs(owner.speed);
-    spanT = instance.paramSpan ? [instance.paramSpan.start, instance.paramSpan.end] : [owner.sourceIn, fadd(owner.sourceIn, fmul(owner.duration, owner.speed))];
+    const offset = owner.rateOffset || ZERO;
+    toX = kind === 'timing' ? f => fadd(offset, fmul(fromF(f), owner.speed)) : f => sourceFraction(owner, fromF(f));
+    xs = kind === 'timing' ? lf => secs(offset) + lf / fps() * secs(owner.speed) : lf => sourceAt(owner, lf / fps());
+    spanT = instance.paramSpan ? [instance.paramSpan.start, instance.paramSpan.end] : [toX(0), toX(durF)];
   }
-  const localF = x => transition ? secs(x) * secs(owner.duration) * fps() : (secs(x) - secs(owner.sourceIn)) / secs(owner.speed) * fps();
+  const localF = x => transition ? secs(x) * secs(owner.duration) * fps() : kind === 'timing' ? (secs(x) - secs(owner.rateOffset || ZERO)) / secs(owner.speed) * fps() : localAt(owner, secs(x)) * fps();
   // Edits apply to the instance as it is when their turn in the queue comes.
   const target = { kind, id: owner.id, effect: kind === 'effect' ? instance.id : undefined };
-  const preview = change => { clearTimeout(frameTimer); playback.previewParams(target, change ? change({ ...(instance.params || {}) }) : undefined); };
+  const preview = change => { if (kind === 'audio') return; clearTimeout(frameTimer); playback.previewParams(target, change ? change({ ...(instance.params || {}) }) : undefined); };
   const write = (change, message) => { const draft = playback.paramDraft; return edit(() => {
     const fresh = transition ? transitionById(owner.id) : clipById(owner.id); if (!fresh) return null;
+    if (native) return [put('clips', { id: fresh.id, [kind]: change({ ...fresh[kind] }) })];
     if (kind === 'effect') {
       if (!fresh.effects?.some(e => e.id === instance.id)) return null;
       return [put('clips', { id: fresh.id, effects: fresh.effects.map(e => e.id === instance.id ? { ...e, params: change({ ...(e.params || {}) }) } : e) })];
     }
     return [put(transition ? 'transitions' : 'clips', { id: fresh.id, params: change({ ...(fresh.params || {}) }) })];
   }, message).finally(() => { if (draft) playback.previewParams(target, undefined, draft); }); };
-  return { kind, key: `${kind}:${owner.id}:${kind === 'effect' ? instance.id : ''}`, owner, instance, media: m, fields: paramFields(m), s0, durF, toX, xs, localF,
+  return { kind, key: `${kind}:${owner.id}:${kind === 'effect' ? instance.id : ''}`, owner, instance, media: m, fields: native ? Object.entries(PS.groups[kind]) : paramFields(m), s0, durF, toX, xs, localF,
     span: [secs(spanT[0]), secs(spanT[1])], spanT, playLocal: () => Math.max(0, Math.min(durF, playF - s0)), write, preview };
 }
 const activeCurve = (f, v) => PS.animatable(f) && !!PS.curve(f, v);
@@ -2282,6 +2284,7 @@ function drawParams(box, t, locked) {
     let control, scrub;
     if (f.type === 'number') ({ control, scrub } = numberControl(f, at(), locked, commit, preview));
     else if (f.type === 'boolean') control = segmented([[false, 'Off'], [true, 'On']], at(), commit, locked);
+    else if (t.kind === 'transform' && id === 'fit') control = segmented([['fit','Fit','Show the whole picture.'],['fill','Fill','Crop to cover the frame.']], at(), commit, locked);
     else if (f.type === 'choice') { control = h('select', { disabled: locked, 'aria-label': label }, ...f.choices.map(c => h('option', { value: c, selected: c === at() }, c))); control.onchange = () => commit(control.value); }
     else if (f.type === 'color') control = colorInput(at(), locked, commit, preview);
     else control = textParam(t, id, f, at(), locked);
@@ -2370,6 +2373,7 @@ function curveEditor(t, id, f, v, locked) {
       const a = pts[i], b = pts[i + 1];
       if (!a || !b || !Array.isArray(a.ease)) continue;
       const la = t.localF(a.t), lb = t.localF(b.t);
+      if (!Number.isFinite(la) || !Number.isFinite(lb)) continue;
       for (const [k, anchorF, anchorV] of [[0, la, a.v], [1, lb, b.v]]) {
         const hf = la + a.ease[k * 2] * (lb - la), hv = a.v + a.ease[k * 2 + 1] * (b.v - a.v);
         lines += `M${10 * xPct(anchorF)} ${yPct(anchorV)}L${10 * xPct(hf)} ${yPct(hv)}`;
@@ -2388,7 +2392,7 @@ function curveEditor(t, id, f, v, locked) {
   }
   function drawFields() {
     const p = pts[sel];
-    if (!p) { fields.replaceChildren(); return; }
+    if (!p || !Number.isFinite(t.localF(p.t))) { fields.replaceChildren(); return; }
     const name = PS.easeName(p.ease), custom = Array.isArray(name);
     const ease = h('select', { disabled: locked, 'aria-label': 'Ease' }, ...EASE_OPTIONS.map(([value, label]) => h('option', { value, selected: value === name }, label)), custom ? h('option', { value: 'custom', selected: true }, 'Custom') : null);
     ease.onchange = () => { if (ease.value === 'custom') return; const next = PS.ease(ease.value); if (next === undefined) delete p.ease; else p.ease = next; save('Curve ease'); };
@@ -2477,7 +2481,7 @@ function drawTransitionInspector(box, t) {
   const params=paramTarget('transition',t);
   if(params.fields.length){const section=h('div',{class:'insp-section'},h('div',{class:'section-title'},'Parameters'));drawParams(section,params,locked);box.append(section);}
   const before=t.alignment==='start'?0:t.alignment==='end'?secs(t.duration):secs(t.duration)/2,after=secs(t.duration)-before;
-  const hold=(sourceBound(mediaById(a.mediaId))&&secs(a.sourceIn)+(secs(a.duration)+after)*secs(a.speed)>secs(mediaById(a.mediaId).duration)+1e-7)||(sourceBound(mediaById(b.mediaId))&&secs(b.sourceIn)<before*secs(b.speed));
+  const hold=(sourceBound(mediaById(a.mediaId))&&sourceAt(a,secs(a.duration)+after)>secs(mediaById(a.mediaId).duration)+1e-7)||(sourceBound(mediaById(b.mediaId))&&sourceAt(b,-before)<0);
   box.append(h('div',{class:'insp-note'},hold?'Uses held boundary frames where source footage runs out.':'Uses available source footage. Cut position and timeline duration stay fixed.'),
     h('div',{class:'insp-note'},asset?.metadata.authoringPath||asset?.path||''),
     h('button',{class:'chip-button',disabled:locked,onclick:()=>perform(async()=>{const r=await api.command({command:'asset-duplicate',assetId:t.assetId});await api.command({command:'apply',batch:{preconditions:r.revisions,operations:[put('transitions',{id:t.id,assetId:r.media.id})]}});},'Transition made unique')},'Make unique'),
@@ -2489,9 +2493,11 @@ function drawEffectsInspector(box, c, locked) {
   const effects = c.effects || [], set = (next, message) => edit([put('clips', { id: c.id, effects: next })], message);
   for (const [index, effect] of effects.entries()) {
     const name = mediaName(mediaById(effect.assetId));
-    const up = index ? h('button', { class: 'icon-button small flip', disabled: locked, onclick: () => { const next = [...effects]; [next[index - 1], next[index]] = [next[index], next[index - 1]]; set(next, `${name} moved up`); }, tip: { title: 'Move up', desc: 'Effects apply in list order.' } }, icon('chevron-down')) : null;
+    const up = index ? h('button', { class: 'icon-button small flip', disabled: locked, onclick: () => { const next = [...effects]; [next[index - 1], next[index]] = [next[index], next[index - 1]]; set(next, `${name} moved up`); }, tip: { title: 'Move up', desc: 'Effects apply in list order within each space.' } }, icon('chevron-down')) : null;
     const section = collapsibleSection(name, [h('span', { class: 'tab-spacer' }), up, removeComponent(() => set(effects.filter(e => e.id !== effect.id), `${name} removed`), locked)]);
     section.oncontextmenu = e => contextMenu(e, [{ label: 'Remove', icon: 'x', disabled: locked, run: () => set(effects.filter(e => e.id !== effect.id), `${name} removed`) }]);
+    section.append(field('Input', segmented([['source','Source','Original pixels before crop.'],['output','Output','Project frame after transform.']],
+      effect.space || 'output', space => set(effects.map(e => e.id === effect.id ? { ...e, space } : e), 'Effect input changed'), locked)));
     drawParams(section, paramTarget('effect', c, effect), locked);
     section.append(h('div', { class: 'insp-actions' }, h('button', { class: 'chip-button', disabled: locked, tip: { title: 'Make unique', desc: 'Copy the effect asset so edits to its HTML affect only this clip.' }, onclick: () => perform(async () => { const r = await api.command({ command: 'asset-duplicate', assetId: effect.assetId }); const clip = r.project.clips.find(v => v.id === c.id); return api.command({ command: 'apply', batch: { preconditions: r.revisions, operations: [put('clips', { id: c.id, effects: clip.effects.map(e => e.id === effect.id ? { ...e, assetId: r.media.id } : e) })] } }); }, 'Effect made unique') }, 'Make unique')));
     box.append(section);
@@ -2738,7 +2744,7 @@ function clipBlock(c, t) {
   const m = mediaById(c.mediaId), left = secs(c.start) * pps, width = Math.max(2, secs(c.duration) * pps), speed = secs(c.speed);
   const kind = clipKind(c), audible = clipHasAudio(c), peers = linkedPeers(c), peerSelected = peers.some(o => selection.has(o.id));
   const badges = [];
-  if (Math.abs(speed - 1) > 1e-9) badges.push(h('span', { class: 'clip-badge' }, icon('speed'), pct(speed)));
+  if (c.timing?.rate !== undefined || Math.abs(speed - 1) > 1e-9) badges.push(h('span', { class: 'clip-badge' }, icon('speed'), c.timing?.rate !== undefined ? 'Ramp' : pct(speed)));
   if (c.mute) badges.push(h('span', { class: 'clip-badge' }, icon('mute')));
   if (peers.length) badges.push(h('span', { class: 'clip-badge' }, icon('link')));
   const el = h('div', { class: `clip ${m ? kind : 'missing'} ${selection.has(c.id) ? 'selected' : peerSelected ? 'link-peer' : ''} ${locked ? 'locked' : ''}`, dataset: { id: c.id }, style: { left: `${left}px`, width: `${width}px` } },
@@ -2761,8 +2767,8 @@ function volumePosition(volume) {
   const db = volume > 0 ? Math.max(-60, 20 * Math.log10(volume)) : -60;
   return Math.max(0, Math.min(100, (24 - db) / 84 * 100));
 }
-const pointLocal = (c, p) => (secs(p.time) - secs(c.sourceIn)) / secs(c.speed);
-const sourceAtFrame = (c, f) => fadd(c.sourceIn, fmul(fsub(fromF(f), c.start), c.speed));
+const pointLocal = (c, p) => localAt(c, secs(p.time));
+const sourceAtFrame = (c, f) => sourceFraction(c, fsub(fromF(f), c.start));
 const sameTime = (a, b) => a.num * b.den === b.num * a.den;
 const levelGain = (c, t) => (c.volume ?? 1) * window.AFClipTimeline.automationGain(c, t);
 // Subdivide each eased gain segment to draw its dB curve.
@@ -2833,7 +2839,7 @@ function addAudioControls(el, c, t) {
   el.append(area);
   paintAudioControls(el, c);
   const m = mediaById(c.mediaId);
-  const key = JSON.stringify([c.mediaId, m?.revision, c.sourceIn, c.duration, c.speed]);
+  const key = JSON.stringify([c.mediaId, m?.revision, c.sourceIn, c.duration, c.speed, c.timing, c.rateOffset]);
   if (!waveformRequests.has(key)) {
     waveformRequests.set(key, api.waveform(c.id).then(peaks => ({ peaks }), error => ({ error: error.message })));
     while (waveformRequests.size > 64) waveformRequests.delete(waveformRequests.keys().next().value);
@@ -3184,13 +3190,13 @@ function trimDrag(e) {
   if (d.edge === 'r') {
     en = d.e0 + dF;
     let max = d.nextStart;
-    if (!stretch && sourceBound(m)) { const srcMax = d.s0 + Math.floor((secs(m.duration) - secs(c.sourceIn)) / speed * fps() + 1e-6); if (srcMax < max) max = srcMax; }
+    if (!stretch && sourceBound(m)) { const srcMax = d.s0 + Math.floor(localAt(c, secs(m.duration), true) * fps() + 1e-6); if (srcMax < max) max = srcMax; }
     if (en >= max) { en = max; limit = max === d.nextStart ? 'next clip' : 'end of media'; }
     en = Math.max(d.s0 + 1, en);
   } else {
     s = d.s0 + dF;
     let min = d.prevEnd;
-    if (!stretch && sourceBound(m)) { const srcMin = d.s0 - Math.floor(secs(c.sourceIn) / speed * fps() + 1e-6); if (srcMin > min) min = srcMin; }
+    if (!stretch && sourceBound(m)) { const srcMin = d.s0 - Math.floor(-localAt(c, 0) * fps() + 1e-6); if (srcMin > min) min = srcMin; }
     if (s <= min) { s = min; limit = min === d.prevEnd && min > 0 ? 'previous clip' : 'start of media'; }
     s = Math.min(d.e0 - 1, s);
   }
@@ -3285,7 +3291,7 @@ function onDragUp(e) {
       if (lockedRefusal(group) !== false) return null;
       const duration = fromF(r.dur), changes = { duration };
       if (r.stretch) changes.speed = frac(c.speed.num * (d.e0 - d.s0), c.speed.den * r.dur);
-      if (d.edge === 'l') { changes.start = fromF(r.s); if (!r.stretch) changes.sourceIn = fadd(c.sourceIn, fmul(fsub(fromF(r.s), c.start), c.speed)); }
+      if (d.edge === 'l') { changes.start = fromF(r.s); if (!r.stretch) Object.assign(changes, trimmedSource(c, fsub(fromF(r.s), c.start))); }
       // Companions get the same timing explicitly, plus their own fade clamps.
       const ids = new Set(group.map(o => o.id));
       const gone = transitions().filter(t => d.edge === 'l' ? ids.has(t.toClipId) : ids.has(t.fromClipId));

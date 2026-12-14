@@ -132,7 +132,7 @@ window.NativePreview = class NativePreview {
     entry.videoCallback = video.requestVideoFrameCallback(presented);
     return entry.loaded;
   }
-  sourceTime(entry, time) { return entry.clip.sourceIn + (time - entry.clip.start) * entry.clip.speed; }
+  sourceTime(entry, time) { return window.AFClipTimeline.sourceAt(entry.clip, time - entry.clip.start); }
   frameIndex(entry, time) {
     const pts = entry.media.pts;
     let low = 0, high = pts.length;
@@ -153,6 +153,7 @@ window.NativePreview = class NativePreview {
     this.frames.set(key, { bitmap, bytes, demand }); this.frameBytes += bytes; return true;
   }
   proxyFrame(entry, time) {
+    if (entry.clip.effects?.some(e => e.space === 'source')) return null;
     const proxy = entry.media.seekProxy;
     if (!proxy) return null;
     const index = this.frameIndex(entry, time) - proxy.first;
@@ -168,6 +169,7 @@ window.NativePreview = class NativePreview {
     return this.storeFrame(this.frameKey(entry, this.frameTime(entry,time)), bitmap, true);
   }
   cacheFrame(entry, time) {
+    if (entry.clip.effects?.some(e => e.space === 'source')) return;
     const key = this.frameKey(entry, time); if (this.frames.has(key)) return;
     const video = entry.content;
     const scale = Math.min(1, this.setup.width / video.videoWidth, this.setup.height / video.videoHeight);
@@ -185,6 +187,7 @@ window.NativePreview = class NativePreview {
     this.storeFrame(key, bitmap, demand);
   }
   cachedFrame(entry, time, display = false) {
+    if (entry.clip.effects?.some(e => e.space === 'source')) return false;
     const pts = this.frameTime(entry, time), key = this.frameKey(entry, pts), cached = this.frames.get(key);
     if (!cached || !display) return !!cached;
     cached.demand = true;
@@ -267,7 +270,7 @@ window.NativePreview = class NativePreview {
     await loaded;
     if (this.closed || entry.content !== video) return;
     entry.lastSeekAt = performance.now();
-    video.pause(); video.playbackRate = entry.clip.speed;
+    video.pause(); video.playbackRate = Math.max(.0625, Math.min(16, entry.clip.speed));
     if (Math.abs(video.currentTime - target) < .0001 && video.readyState >= 2 && !video.seeking) return;
     await new Promise((resolve, reject) => {
       const finish = error => { clearTimeout(timer); video.removeEventListener('seeked', done); video.removeEventListener('emptied', done); error ? reject(error) : resolve(); };
@@ -278,13 +281,14 @@ window.NativePreview = class NativePreview {
       if (!video.seeking || Math.abs(video.currentTime - target) >= .0001) video.currentTime = Math.max(0, target);
     });
   }
-  graphic(entry, time) {
-    if (entry.graphicBusy) { entry.graphicNext = time; return entry.graphicBusy; }
+  graphic(entry, item) {
+    const time = item.sourceTime;
+    if (entry.graphicBusy) { entry.graphicNext = item; return entry.graphicBusy; }
     const version = entry.graphicVersion;
     entry.graphicBusy = entry.loaded.then(() => {
       if (this.closed) return;
       const clip = entry.clip, schema = window.AFClipAssetSchema, text = schema.textValues(clip.media.metadata?.asset, clip.params);
-      if(this.setup.graphics[entry.clip.mediaId]?.asset)return this.assets.content(entry.clip.id,entry.clip.mediaId,entry.content,entry.loaded,{sourceTime:time,paramTime:time,paramSpan:schema.span(clip,[clip.sourceIn,clip.sourceIn+clip.duration*clip.speed]),params:entry.clip.params,seed:entry.clip.seed,duration:entry.clip.duration,progress:Math.max(0,Math.min(1,(time-entry.clip.sourceIn)/entry.clip.speed/entry.clip.duration))});
+      if(this.setup.graphics[entry.clip.mediaId]?.asset)return this.assets.content(entry.clip.id,entry.clip.mediaId,entry.content,entry.loaded,item);
       return new Promise((resolve, reject) => {
       if (this.closed) return resolve();
       const id = ++this.requestId;
@@ -403,14 +407,14 @@ window.NativePreview = class NativePreview {
         await entry.graphicBusy;
         if (generation !== this.generation || this.closed) return;
         entry.graphicNext = null;
-        return this.graphic(entry, item.sourceTime);
+        return this.graphic(entry, item);
       }
       return entry.loaded;
     }));
     if (!cached) this.seekWork = work;
     await work;
     if (generation !== this.generation || this.closed) return false;
-    if (!forPlayback) for (const item of items) if (item.kind === 'video' && !this.entries.get(item.clipId).media.seekProxy) {
+    if (!forPlayback) for (const item of items) if (item.kind === 'video' && !this.entries.get(item.clipId).media.seekProxy && !item.effects.some(e => e.space === 'source')) {
       const entry = this.entries.get(item.clipId), frame = this.frameTime(entry, item.sourceTime);
       if (this.cachedFrame(entry, frame)) this.prefetch(entry, frame);
       else entry.prefetchRequest = { time:frame };
@@ -444,7 +448,7 @@ window.NativePreview = class NativePreview {
     const items = this.layout(time), active = new Set(items.map(i => i.clipId));
     for (const item of items) {
       const entry = this.entries.get(item.clipId); if (!entry) continue;
-      if (item.kind === 'graphic') this.graphic(entry, item.sourceTime).catch(this.onError);
+      if (item.kind === 'graphic') this.graphic(entry, item).catch(this.onError);
     }
     for (const [id, entry] of this.entries) {
       if (entry.media.kind !== 'video') continue;
@@ -457,7 +461,13 @@ window.NativePreview = class NativePreview {
       if (entry.warming || video.readyState < 2 || video.seeking) continue;
       this.hideStill(entry);
       if(sourceTime<0||sourceTime>=entry.media.pts[entry.media.pts.length-1]){video.pause();const target=this.frameTime(entry,Math.max(0,sourceTime));if(Math.abs(video.currentTime-target)>.002)video.currentTime=target+.0001;continue;}
-      const error = sourceTime - video.currentTime, speed = entry.clip.speed;
+      const error = sourceTime - video.currentTime, speed = window.AFClipTimeline.sourceAt(entry.clip, time-entry.clip.start, true);
+      if (speed < .0625 || speed > 16) {
+        video.pause();
+        const target = this.frameTime(entry, sourceTime);
+        if (this.frameTime(entry, video.currentTime) !== target) video.currentTime = target+.0001;
+        continue;
+      }
       // A hidden source can take ~250 ms to finish a seek. Immediately seeking
       // again for that accumulated clock error traps it in a seek loop. Give
       // playback a chance to catch up before another discontinuous correction.

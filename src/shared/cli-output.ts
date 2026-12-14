@@ -64,7 +64,7 @@ export function compactResult(value:any):any {
   if(value.kind==='review'&&value.status==='completed'){
    const {id,kind,status,output,projectRevision,sequenceId,range,width,height,frameRate,frames}=value;
    return {id,kind,status,output,projectRevision,sequenceId,range,width,height,frameRate,frames,
-    audioClips:value.reviewMode==='video'?undefined:value.stats.audioClips};
+    loudness:value.stats.loudness,audioClips:value.reviewMode==='video'?undefined:value.stats.audioClips};
   }
   omit('queuePosition',null);
   if(value.status==='completed'){omit('progress',1);if(['Ready','completed'].includes(value.phase))delete out.phase;}
@@ -91,10 +91,10 @@ export function compactResult(value:any):any {
  if(value.trackId&&value.mediaId){
   omit('volume',1);omit('mute',false);omit('speed',{num:1,den:1});
   for(const key of ['sourceIn','fadeIn','fadeOut'])omit(key,{num:0,den:1});
-  omit('linkId',null);omit('generationId',null);empty('effects','volumePoints','text','params');
+  omit('linkId',null);omit('generationId',null);empty('effects','volumePoints','text','params','timing','audio');
   if(value.transform){
    out.transform={...value.transform};
-   for(const [key,defaultValue] of Object.entries({x:0,y:0,rotation:0,scale:1,opacity:1,fit:'fit'}))
+   for(const [key,defaultValue] of Object.entries({x:0,y:0,rotation:0,scale:1,opacity:1,fit:'fit',cropX:.5,cropY:.5,zoom:1}))
     if(out.transform[key]===defaultValue)delete out.transform[key];
    empty('transform');
   }

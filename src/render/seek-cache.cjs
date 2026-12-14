@@ -1,4 +1,5 @@
 // Regenerable, bounded seek-only JPEG packets. Playback/export use originals.
+const { sourceAt } = require('./timeline.cjs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
@@ -15,8 +16,8 @@ module.exports = async function prepareSeekCache({ media, plan, directory, budge
     if (m.kind !== 'video' || !m.file || !m.pts?.length) continue;
     const clips = plan.clips.filter(c => c.mediaId === id);
     if (!clips.length) continue;
-    const begin = Math.max(0, Math.min(...clips.map(c => c.sourceIn + (c.visibleStart - c.start) * c.speed)));
-    const end = Math.max(...clips.map(c => c.sourceIn + (c.visibleEnd - c.start) * c.speed));
+    const begin = Math.max(0, Math.min(...clips.map(c => sourceAt(c,c.visibleStart-c.start))));
+    const end = Math.max(...clips.map(c => sourceAt(c,c.visibleEnd-c.start)));
     let first = 0; while (first + 1 < m.pts.length && m.pts[first + 1] <= begin + 1e-7) first++;
     let last = first; while (last + 1 < m.pts.length && m.pts[last + 1] < end + 1e-7) last++;
     const stat = await fs.stat(m.file);

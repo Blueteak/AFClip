@@ -144,6 +144,27 @@
   }
   const span = (instance, fallback) => instance?.paramSpan ? [sec(instance.paramSpan.start), sec(instance.paramSpan.end)] : fallback;
   const hasCurveDefault = asset => Object.values(asset?.parameters || {}).some(f => isCurve(f.default));
-  const api = { manifest, parameters, override, evaluate, curve, textValues, ease, easeName, mixColor, animatable, isCurve, span, hasCurveDefault, EASINGS };
+  // The same declarations drive native controls, asset curves and CLI validation.
+  const number = (label, value, min, max, step = .01, unit) =>
+    ({ type:'number', label, default:value, min, max, step, unit });
+  const groups = {
+    audio:{
+      gain:number('Gain',1,0,16), lowpass:number('Low pass',20000,20,20000,1,'Hz'),
+      highpass:number('High pass',0,0,18000,1,'Hz'), pitch:number('Pitch',0,-12,12,.1,'st'),
+      pan:number('Pan',0,-1,1), threshold:number('Threshold',-18,-60,0,.1,'dB'),
+      ratio:number('Ratio',1,1,20,.1), reverb:number('Reverb',0,0,1),
+      delay:number('Delay mix',0,0,1), delayMs:number('Delay',220,1,1500,1,'ms'),
+      mix:{type:'choice',label:'Ducking',default:'normal',choices:['normal','voice','duck']},
+      normalize:{type:'choice',label:'Source LUFS',default:'off',choices:['off','-14','-16','-23']},
+    },
+    timing:{rate:number('Speed ramp',1,0,16,.01,'×')},
+    transform: {
+      x:number('Position X',0,undefined,undefined,1,'px'), y:number('Position Y',0,undefined,undefined,1,'px'),
+      scale:number('Scale',1,Number.MIN_VALUE), rotation:number('Rotation',0,undefined,undefined,.1,'°'),
+      opacity:number('Opacity',1,0,1), fit:{type:'choice',label:'Framing',default:'fit',choices:['fit','fill']},
+      cropX:number('Crop X',.5,0,1,.001), cropY:number('Crop Y',.5,0,1,.001), zoom:number('Zoom',1,1),
+    },
+  };
+  const api = { groups, manifest, parameters, override, evaluate, curve, textValues, ease, easeName, mixColor, animatable, isCurve, span, hasCurveDefault, EASINGS };
   if (typeof module !== 'undefined') module.exports = api; else root.AFClipAssetSchema = api;
 })(globalThis);

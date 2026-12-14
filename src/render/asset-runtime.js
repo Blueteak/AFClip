@@ -38,7 +38,10 @@ window.AssetRuntime = class AssetRuntime {
     const began=performance.now();const entry=this.entry(id,instance.assetId);await entry.loaded;
     if(this.closed){inputs.forEach(i=>i.close());return null;}
     const schema=window.AFClipAssetSchema,params=schema.parameters(entry.asset.asset,instance.params,curve);
-    const data={...context,width:this.width,height:this.height,params,text:schema.textValues(entry.asset.asset,instance.params),seed:instance.seed||0};
+    const data={width:this.width,height:this.height,...context,params,text:schema.textValues(entry.asset.asset,instance.params),seed:instance.seed||0};
+    if(id.startsWith('effect:')){
+      entry.iframe.style.width=data.width+'px';entry.iframe.style.height=data.height+'px';
+    }
     // Preserve fallback copies only for intermediates that render arbitrary DOM.
     const backup=bitmap?await Promise.all(inputs.map(i=>createImageBitmap(i))):[];
     let result;
@@ -70,29 +73,38 @@ window.AssetRuntime = class AssetRuntime {
       source=owned=await this.rasterImage(item.mediaId,{time:item.sourceTime,text:item.text,width:this.setup.graphics[item.mediaId].width,height:this.setup.graphics[item.mediaId].height,params:item.params,seed:item.seed,x:item.paramTime,span:item.paramSpan});
     }
     if(!source)throw new Error(`Input ${item.clipId} is not ready`);
+    const apply=(effect,image,width,height)=>this.render('effect:'+item.clipId+':'+effect.id,effect,[image],
+      {time:item.sourceTime,progress:item.progress,duration:item.duration,width,height},true,
+      {x:item.paramTime,span:window.AFClipAssetSchema.span(effect,item.visibleSpan)});
+    for(const effect of item.effects||[])if(effect.space==='source'){
+      const input=owned||await createImageBitmap(source);
+      source=owned=await apply(effect,input,input.width,input.height);
+      if(!source)return null;
+    }
     const canvas=entry.assetInput||(entry.assetInput=new OffscreenCanvas(w,h)),ctx=canvas.getContext('2d');
     if(canvas.width!==w)canvas.width=w;if(canvas.height!==h)canvas.height=h;
     ctx.clearRect(0,0,w,h);ctx.save();ctx.globalAlpha=item.opacity;
     ctx.translate(w/2+(tr.x||0),h/2+(tr.y||0));ctx.rotate((tr.rotation||0)*Math.PI/180);ctx.scale(tr.scale||1,tr.scale||1);
     const sw=source.videoWidth||source.naturalWidth||source.width,sh=source.videoHeight||source.naturalHeight||source.height;
-    const fit=tr.fit==='fill'?Math.max(w/sw,h/sh):Math.min(w/sw,h/sh);
-    // object-fit crops within the clip box before its outer transform.
-    // Cropping afterwards would rotate discarded source pixels back into view.
-    if(tr.fit==='fill')ctx.drawImage(source,(sw-w/fit)/2,(sh-h/fit)/2,w/fit,h/fit,-w/2,-h/2,w,h);
-    else ctx.drawImage(source,-sw*fit/2,-sh*fit/2,sw*fit,sh*fit);
+    // Pan inside the original, then place the visible rectangle in output pixels.
+    const fit=(tr.fit==='fill'?Math.max(w/sw,h/sh):Math.min(w/sw,h/sh))*(tr.zoom??1);
+    const cw=Math.min(sw,w/fit),ch=Math.min(sh,h/fit);
+    const left=Math.max(0,Math.min(sw-cw,(tr.cropX??.5)*sw-cw/2));
+    const top=Math.max(0,Math.min(sh-ch,(tr.cropY??.5)*sh-ch/2));
+    ctx.drawImage(source,left,top,cw,ch,-cw*fit/2,-ch*fit/2,cw*fit,ch*fit);
     ctx.restore();owned?.close();
     let image=canvas.transferToImageBitmap();
-    for(const effect of item.effects||[])image=await this.render('effect:'+item.clipId+':'+effect.id,effect,[image],{time:item.sourceTime,progress:item.progress,duration:item.duration},true,{x:item.paramTime,span:window.AFClipAssetSchema.span(effect,item.visibleSpan)});
+    for(const effect of item.effects||[])if(effect.space!=='source')image=await apply(effect,image,w,h);
     return image;
   }
-  needsComposition(item){return !!item&&(!!item.effects?.length||this.compositedClips.has(item.clipId));}
+  needsComposition(item){return !!item&&(!!item.effects?.length||item.transform.cropX!=null||item.transform.cropY!=null||item.transform.zoom!=null||this.compositedClips.has(item.clipId));}
   async compose(items,entries,epoch=this.epoch){
     const started=performance.now();
     const transitions=new Map(),effectItems=[];
     for(const item of items){if(item.kind==='audio')continue;if(item.transition){const tr=item.transition;if(!transitions.has(tr.id))transitions.set(tr.id,{tr,items:[]});transitions.get(tr.id).items.push(item);}else if(this.needsComposition(item))effectItems.push(item);}
     for(const item of effectItems){
       const entry=entries.get(item.clipId);
-      if(this.compositedClips.has(item.clipId)&&!entry.still?.width&&(!entry.content||(item.kind==='video'&&entry.content.readyState<2)))continue;
+      if(this.setup.compositeTransitions&&!entry.still?.width&&(!entry.content||(item.kind==='video'&&entry.content.readyState<2)))continue;
       const image=await this.input(item,entry);
       if(this.closed||epoch!==this.epoch){image?.close();return;}
       if(!entry.effectOutput){entry.effectOutput=document.createElement('canvas');this.stage.append(entry.effectOutput);Object.assign(entry.effectOutput.style,{position:'absolute',inset:'0',width:'100%',height:'100%'});}

@@ -1,6 +1,7 @@
 import {createRequire} from 'node:module';
-import {assert,fail,trackLocked,rational,parseTime,add,sub,mul,cmp,seconds,ZERO} from '../shared/project.ts';
+import {assert,fail,trackLocked,sourceTime,parseTime,add,sub,mul,cmp,seconds,ZERO} from '../shared/project.ts';
 import type {Time} from '../shared/project.ts';
+const clock=createRequire(import.meta.url)('../render/timeline.cjs');
 const schema=createRequire(import.meta.url)('../shared/asset.cjs');
 
 // Agents address curve points in visible seconds or percent. Clip and effect points
@@ -9,18 +10,28 @@ const schema=createRequire(import.meta.url)('../shared/asset.cjs');
 function resolve(p:any,c:any){
  const clip=p.clips.find((v:any)=>v.id===c.id),transition=!clip&&p.transitions.find((v:any)=>v.id===c.id);
  assert(clip||transition,'Clip or transition not found',{id:c.id});
- if(transition){assert(!c.effect,'Transitions have no effects');const media=p.media.find((m:any)=>m.id===transition.assetId);return {owner:transition,instance:transition,media,kind:'transition',duration:transition.duration,
-  toX:(local:Time)=>mul(local,{num:transition.duration.den,den:transition.duration.num}),toLocal:(x:Time)=>mul(x,transition.duration),percentX:(pct:Time)=>mul(pct,{num:1,den:100})};}
- const instance=c.effect?(clip.effects||[]).find((e:any)=>e.id===c.effect):clip;
+ if(transition){assert(!c.group&&!c.effect,'Transitions have no effects');const media=p.media.find((m:any)=>m.id===transition.assetId);return {owner:transition,instance:transition,media,kind:'transition',duration:transition.duration,
+  toX:(local:Time)=>mul(local,{num:transition.duration.den,den:transition.duration.num}),toLocal:(x:Time)=>seconds(mul(x,transition.duration)),percentX:(pct:Time)=>mul(pct,{num:1,den:100})};}
+ const native=c.group!==undefined;
+ if(native){
+  assert(!c.effect&&Object.hasOwn(schema.groups,c.group),'Choose one native parameter group or --effect');
+  const m=p.media.find((v:any)=>v.id===clip.mediaId);
+  if(c.group==='audio')assert(m.metadata.hasAudio&&clip.stream!=='video','Audio controls require an audible stream');
+  if(c.group==='transform')assert(m.kind!=='audio'&&clip.stream!=='audio','Transform requires a visual clip');
+ }
+ const instance=native?{params:clip[c.group]}:c.effect?(clip.effects||[]).find((e:any)=>e.id===c.effect):clip;
  assert(instance,'Effect not found',{clipId:clip.id,effect:c.effect});
  const media=p.media.find((m:any)=>m.id===(c.effect?instance.assetId:clip.mediaId));
- assert(media?.kind==='graphic','Parameters require an HTML graphic clip, effect or transition',{id:c.id});
- const toX=(local:Time)=>add(clip.sourceIn,mul(local,clip.speed));
- return {owner:clip,instance,media,kind:c.effect?'effect':'clip',duration:clip.duration,toX,toLocal:(x:Time)=>mul(sub(x,clip.sourceIn),{num:clip.speed.den,den:clip.speed.num}),percentX:(pct:Time)=>toX(mul(clip.duration,mul(pct,{num:1,den:100})))};
+ assert(native||media?.kind==='graphic','Use --group transform, timing or audio for native clip controls',{id:c.id});
+ const timing=c.group==='timing';
+ const toX=(local:Time)=>timing?add(clip.rateOffset||ZERO,mul(local,clip.speed)):sourceTime(clip,local);
+ const toLocal=(x:Time)=>!timing&&clip.timing?.rate!==undefined?clock.localAt(clip,seconds(x)):
+   seconds(mul(sub(x,timing?clip.rateOffset||ZERO:clip.sourceIn),{num:clip.speed.den,den:clip.speed.num}));
+ return {owner:clip,instance,media,kind:native?c.group:c.effect?'effect':'clip',duration:clip.duration,toX,toLocal,percentX:(pct:Time)=>toX(mul(clip.duration,mul(pct,{num:1,den:100})))};
 }
 // Declared parameters first, then undeclared data-text fields in HTML order.
 function bindDefault(r:any,curve:any[]){
- const span=r.kind==='transition'?null:r.instance.paramSpan||{start:r.owner.sourceIn,end:add(r.owner.sourceIn,mul(r.owner.duration,r.owner.speed))};
+ const span=r.kind==='transition'?null:r.instance.paramSpan||{start:r.owner.sourceIn,end:sourceTime(r.owner,r.owner.duration)};
  return curve.map((p:any)=>{const pct=mul(parseTime(p.at.slice(0,-1)),{num:1,den:100}),x=span?add(span.start,mul(sub(span.end,span.start),pct)):pct;return {t:x,v:p.v,...(p.ease?{ease:schema.ease(p.ease)}:{})};});
 }
 function fields(media:any){
@@ -43,14 +54,16 @@ function point(r:any,field:any,input:any){
  return out;
 }
 function summarize(r:any,field:any,v:any){
- const at=(t:Time)=>round(seconds(r.toLocal(t)));
+ // An indefinite freeze can make a stored source key unreachable.
+ const at=(t:Time)=>{const local=r.toLocal(t);return Number.isFinite(local)?round(local):{source:t};};
  const value=(v:any)=>typeof v==='number'?Math.round(v*1e6)/1e6:v;
  return v.curve.map((p:any)=>{const ease=schema.easeName(p.ease);return ease==='linear'?[at(p.t),value(p.v)]:[at(p.t),value(p.v),ease];});
 }
 function describe(r:any,id:string,field:any,value:any,full:boolean){
  const out:any={id,type:field.type};
  if(full){Object.assign(out,field);if(value!==undefined)out.override=value;return out;}
- for(const key of ['label','unit','min','max','softMin','softMax','step','integer','slider','choices'])if(field[key]!==undefined)out[key]=field[key];
+ const keys=Object.hasOwn(schema.groups,r.kind)?['unit','min','max','choices']:['label','unit','min','max','softMin','softMax','step','integer','slider','choices'];
+ for(const key of keys)if(field[key]!==undefined&&field[key]!==Number.MIN_VALUE)out[key]=field[key];
  const def=schema.isCurve(field.default)?{curve:field.default.curve.map((p:any)=>[p.at,p.v,...(p.ease?[p.ease]:[])])}:field.default;
  if(value===undefined){if(schema.isCurve(field.default))out.curve=summarize(r,field,{curve:bindDefault(r,field.default.curve)});else out.value=field.default;return out;}
  if(schema.isCurve(value)){
@@ -61,18 +74,19 @@ function describe(r:any,id:string,field:any,value:any,full:boolean){
 function target(state:any,c:any){
  assert(typeof c.id==='string','Target clip or transition ID required');
  const r=resolve(state.p,c);
- return {r,list:fields(r.media)};
+ return {r,list:c.group?Object.entries<any>(schema.groups[c.group]):fields(r.media)};
 }
 export function inspectParams(state:any,c:any){
  const {r,list}=target(state,c),params=r.instance.params||{};
- const result:any={id:c.id,...(c.effect?{effect:c.effect}:{}),revision:r.owner.revision,mediaRevision:r.media.revision,duration:seconds(r.duration),
+ const result:any={id:c.id,...(c.group?{group:c.group}:{}),...(c.effect?{effect:c.effect}:{}),revision:r.owner.revision,mediaRevision:r.media.revision,duration:seconds(r.duration),
   params:list.map(([id,field])=>describe(r,id,field,params[id],!!c.full))};
  if(c.full&&r.instance.paramSpan)result.paramSpan=r.instance.paramSpan;
  if(c.at!==undefined){
   const times=(Array.isArray(c.at)?c.at:[c.at]);assert(times.length<=100,'Evaluate at most 100 times');
-  const span=r.kind==='transition'?[0,1]:schema.span(r.instance,[seconds(r.owner.sourceIn),seconds(add(r.owner.sourceIn,mul(r.owner.duration,r.owner.speed)))]);
-  const xs=times.map((t:any)=>seconds(parseAt(r,t)));
+  const span=r.kind==='transition'?[0,1]:schema.span(r.instance,[seconds(r.owner.sourceIn),seconds(sourceTime(r.owner,r.owner.duration))]);
+  const coords=times.map((t:any)=>parseAt(r,t)),xs=coords.map(seconds);
   result.evaluated={at:times,values:Object.fromEntries(list.filter(([id,f])=>schema.animatable(f)&&(c.full||schema.curve(f,params[id]))).map(([id,f])=>[id,xs.map(x=>{const v=schema.evaluate(f,params[id],x,span);return typeof v==='number'&&!c.full?round(v):v;})]))};
+  if(c.group==='timing')result.evaluated.sourceSeconds=coords.map(x=>clock.sourceAt(r.owner,r.toLocal(x))).map(x=>Number(x.toFixed(9)));
  }
  return result;
 }
@@ -83,7 +97,7 @@ export function editParams(state:any,c:any){
  assert(Array.isArray(c.ops)&&c.ops.length>0&&c.ops.length<=200,'Supply 1 to 200 parameter operations');
  state.requireUnlocked();if(trackLocked(state.p,r.owner.trackId))fail('TRACK_LOCKED','Cannot modify a locked track',{trackId:r.owner.trackId});
  const params:any=structuredClone(r.instance.params||{}),fieldMap=new Map(list),edited=new Set<string>();
- const span=r.kind==='transition'?null:r.instance.paramSpan||{start:r.owner.sourceIn,end:add(r.owner.sourceIn,mul(r.owner.duration,r.owner.speed))};
+ const span=r.kind==='transition'?null:r.instance.paramSpan||{start:r.owner.sourceIn,end:sourceTime(r.owner,r.owner.duration)};
  // A default curve becomes explicit, bound to the instance span, when first edited.
  const points=(id:string,field:any)=>{
   const v=params[id];if(schema.isCurve(v))return v.curve;
@@ -126,7 +140,7 @@ export function editParams(state:any,c:any){
  }
  for(const id of edited)if(params[id]!==undefined){try{schema.override(id,fieldMap.get(id),params[id]);}catch(e:any){fail('VALIDATION',e.message,{param:id});}}
  const owner=r.owner;
- const value=r.kind==='effect'?{id:owner.id,effects:owner.effects.map((e:any)=>e.id===c.effect?{...e,params}:e)}:{id:owner.id,params};
+ const value=c.group?{id:owner.id,[c.group]:params}:r.kind==='effect'?{id:owner.id,effects:owner.effects.map((e:any)=>e.id===c.effect?{...e,params}:e)}:{id:owner.id,params};
  const collection=r.kind==='transition'?'transitions':'clips';
  if(JSON.stringify(params)===JSON.stringify(r.instance.params||{}))return {...state.inspect(),params:[...edited].map(id=>describe(r,id,fieldMap.get(id),params[id],false))};
  const result=state.batch({preconditions:state.inspect().revisions,operations:[{op:'put',collection,value}]});

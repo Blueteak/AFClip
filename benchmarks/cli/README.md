@@ -14,6 +14,20 @@ project state, and command output contracts are unchanged.
 
 ## Output tokens
 
+`params` and `param-set` accept `--group transform|timing|audio`. Native parameter
+summaries omit editor labels and steps. Use `params --full` for declarations
+and exact stored overrides. Timing queries with `--at` add
+`evaluated.sourceSeconds` in request order. A held frame can make some keys
+unreachable. Their time is shown as `{source:{num,den}}` in curve summaries.
+Compact clip output omits empty timing and audio groups and centered crop
+defaults (`cropX` and `cropY` 0.5, `zoom` 1). Audio-only reviews add
+`loudness.integratedLUFS` and `loudness.truePeakDbTP`, each null if unmeasurable.
+
+Measured with `tiktoken` / `o200k_base` on Windows, root help took 114 tokens,
+animation help 235, audio help 277 and recipes 292. A four-second portrait
+edit with a four-point speed ramp used 168 tokens for five timing samples
+and 129 for a two-clip WAV review with an explicit output path.
+
 `af-clip review` waits by default. Completed reviews return job ID, kind,
 status, absolute output path, project revision, sequence ID and exact
 half-open timeline range. Video adds dimensions, frame rate and frame count.
@@ -24,7 +38,7 @@ retain their normal status and diagnostics. Invalid ranges include `timelineEnd`
 
 Measured with `tiktoken` / `o200k_base` on one second of a 720p24 project
 using generated cache paths on Windows, the MP4 with sound took 153 tokens,
-picture alone 145, WAV 125 and focused review help 191.
+picture alone 145, WAV 125 before loudness readings. Current focused review help takes 207.
 
 `af-clip preview <project-dir>` returns the player window's process ID once it opens.
 A six-digit PID takes 12 tokens for the complete response with `o200k_base`.

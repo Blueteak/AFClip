@@ -337,7 +337,16 @@ app.whenReady().then(async () => {
     const media = clip && project.media.find(m => m.id === clip.mediaId);
     if (!media || !['audio', 'video'].includes(media.kind) || media.metadata?.hasAudio === false) throw new Error('Clip has no audio');
     const seconds = t => t.num / t.den;
-    return require('../render/waveform.cjs').waveform(path.resolve(projectDir, media.path), seconds(clip.sourceIn), seconds(clip.duration) * seconds(clip.speed));
+    const { sourceAt } = require('../render/timeline.cjs');
+    const start = seconds(clip.sourceIn), duration = seconds(clip.duration), span = sourceAt(clip, duration) - start;
+    if (!span) return new Float32Array(2048);
+    const peaks = await require('../render/waveform.cjs').waveform(path.resolve(projectDir, media.path), start, span);
+    if (clip.timing?.rate === undefined) return peaks;
+    return peaks.map((_, i) => {
+      const t = duration * (i + .5) / peaks.length;
+      const bin = Math.floor((sourceAt(clip,t)-start) / span * peaks.length);
+      return sourceAt(clip,t,true) > 0 ? peaks[Math.min(peaks.length-1,bin)] : 0;
+    });
   });
   handle('library', async (id, folder) => {
     await request('/command', {command:'library-sync'});
