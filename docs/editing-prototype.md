@@ -193,6 +193,16 @@ A disposable four-second audio project verified handle gestures, volume dragging
 
 ## Render and inspect
 
+`review` renders a short window of the active sequence and waits for the file. It uses software rendering and writes to a unique path under the project's `cache/reviews/` unless you supply a destination. The CLI works locally. Sending the file to a video analysis service is a separate step.
+
+```powershell
+af-clip review .cache/my-edit --start 1 --end 3
+af-clip review .cache/my-edit --start 1 --duration 2 --no-audio --image-size low
+af-clip review .cache/my-edit exports/mix.wav --start 1 --end 3 --audio-only
+```
+
+Open `result.output` to check the edit. File time starts at zero, so a cue at 0.75s in these examples is at 1.75s on the timeline. The end is exclusive. Use project frame boundaries for frame comparisons. Review MP4s keep project fps and use the same size presets as frame PNGs, rounding to even dimensions. Graphics keep the project layout. The default includes the mixed soundtrack, even when the range is silent. `--no-audio` skips mixing and omits the audio stream. `--audio-only` skips picture processing and writes 48 kHz stereo PCM. Use `--wait false` for background review and `status` to check completion.
+
 ```powershell
 af-clip frame .cache/my-edit exports/frame.png --time 2 --mode gpu --wait
 af-clip export .cache/my-edit exports/section.mp4 --start 1 --end 3 --mode gpu --wait

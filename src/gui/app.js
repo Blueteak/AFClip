@@ -1416,6 +1416,7 @@ async function showFrame(output, info) {
 async function onJob(job, { silent = false } = {}) {
   if (!job?.id) return;
   const kind = jobKind(job), done = isDone(job.status), failed = isFailed(job.status);
+  if (kind === 'review') return; // Headless inspection must not announce a finished export.
   if (compact && (kind !== 'frame' || !frameFor.has(job.id))) return;
   if (job.mode || job.config?.mode) jobModes.set(job.id, job.mode || job.config.mode);
   if (kind === 'frame') {

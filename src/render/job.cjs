@@ -9,7 +9,7 @@ const ffmpeg = require('ffmpeg-static'), ffprobe = require('../shared/ffprobe.cj
 const { compile, seconds, automationPoints, automationExpression } = require('./timeline.cjs');
 const { getFrameIndex, decodeFrameTimestamps } = require('./frame-index.cjs');
 const { verifyOutput } = require('./verify.cjs');
-const { reviewSize, reviewFilter } = require('../shared/review-image.cjs');
+const { reviewSize, reviewFilter, reviewDimensions } = require('../shared/review-image.cjs');
 const config = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const work = path.join(path.dirname(process.argv[2]), 'render');
 const children = new Set(); let cancelled = false, partial;
@@ -29,7 +29,7 @@ async function run(name, binary, args, capture = false, forward = false) {
     child.on('close', code => { children.delete(child); log.end(); if (cancelled) reject(Object.assign(new Error('Render cancelled'), { code: 'CANCELLED' })); else if (code !== 0) reject(new Error(`${name} exited ${code}. See ${path.join(work, `${name}.log`)}`)); else resolve(Buffer.concat(chunks)); });
   });
 }
-async function audioMix(plan, begin, end) {
+async function audioMix(plan, begin, end, output = path.join(work, 'audio.wav')) {
   const args = ['-hide_banner', '-y'], filters = [], names = []; let n = 0;
   for (const c of plan.clips) {
     if (c.stream === 'video' || !c.media.metadata.hasAudio || c.mute || c.volume === 0 || c.visibleEnd <= begin || c.visibleStart >= end) continue;
@@ -49,7 +49,6 @@ async function audioMix(plan, begin, end) {
     filters.push(`[${n}:a:0]aresample=48000,asetrate=${Math.round(48000 * c.speed)},aresample=48000,atrim=duration=${length},asetpts=PTS-STARTPTS,${gain},adelay=${Math.round((start - begin) * 48000)}S:all=1[${label}]`);
     names.push(`[${label}]`); n++;
   }
-  const output = path.join(work, 'audio.wav');
   if (!n) await run('audio', ffmpeg, ['-hide_banner', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', String(end - begin), '-c:a', 'pcm_s16le', output]);
   else {
     filters.push(`${names.join('')}amix=inputs=${n}:normalize=0:duration=longest,apad,atrim=duration=${end - begin},alimiter=limit=0.95:level=0:latency=1[mix]`);
@@ -69,11 +68,24 @@ async function main() {
     emit({ type: 'complete', output: config.output });
     return;
   }
-  const width = project.resolution.width, height = project.resolution.height;
-  if (width > 4096 || height > 4096) throw new Error('This renderer supports even dimensions up to 4096 pixels per side');
   const begin = config.kind === 'frame' ? seconds(config.frameTime) : config.range ? seconds(config.range.start) : 0;
   const end = config.kind === 'frame' ? begin : config.range ? seconds(config.range.end) : plan.duration;
-  const used = new Set(plan.clips.filter(c => config.kind === 'frame' ? begin >= c.visibleStart && begin < c.visibleEnd : c.visibleEnd > begin && c.visibleStart < end).map(c => c.mediaId));
+  fs.mkdirSync(path.dirname(config.output), { recursive: true });
+  partial = path.join(path.dirname(config.output), `.${path.basename(config.output)}.${config.jobId}.partial${path.extname(config.output)}`);
+  if (config.reviewMode === 'audio') {
+    const audio = await audioMix(plan, begin, end, partial);
+    cancelCheck(); fs.renameSync(partial, config.output); partial = null;
+    emit({ type: 'complete', output: config.output, duration: end - begin, stats: { audioClips: audio.clips, wallMs: performance.now() - started } });
+    return;
+  }
+  // The compositor scales its project-sized stage to the capture viewport.
+  const review = config.kind === 'review';
+  const { width, height } = review ? reviewDimensions(project.resolution, config.imageSize) : project.resolution;
+  if (width > 4096 || height > 4096) throw new Error('This renderer supports even dimensions up to 4096 pixels per side');
+  const used = new Set(plan.clips.filter(c => {
+    if (review && (c.stream === 'audio' || c.media.kind === 'audio')) return false;
+    return config.kind === 'frame' ? begin >= c.visibleStart && begin < c.visibleEnd : c.visibleEnd > begin && c.visibleStart < end;
+  }).map(c => c.mediaId));
   for(const c of plan.clips)if(used.has(c.mediaId)){for(const e of c.effects||[])used.add(e.assetId);for(const tr of c.transitions)used.add(tr.assetId);}
   const media = {}, graphics = {}, indexing = []; let prepared = 0, indexCacheHits = 0;
   emit({ type: 'progress', phase: 'prepare', progress: 0, message: 'Inspecting source timestamps and graphics' });
@@ -93,7 +105,7 @@ async function main() {
         else { assetBytes += fs.statSync(src).size; if (assetBytes > 128 * 1024 * 1024) throw new Error('Graphic snapshot exceeds 128 MiB'); fs.copyFileSync(src, dst); }
       } }
       copy(root, snapshot);
-      graphics[m.id] = { asset:m.metadata.asset, root: snapshot, url: `afclip-graphic://${m.id}/index.html`, width: m.metadata.asset ? width : m.metadata.logicalWidth || 1920, height: m.metadata.asset ? height : m.metadata.logicalHeight || 1080 };
+      graphics[m.id] = { asset:m.metadata.asset, root: snapshot, url: `afclip-graphic://${m.id}/index.html`, width: m.metadata.asset ? project.resolution.width : m.metadata.logicalWidth || 1920, height: m.metadata.asset ? project.resolution.height : m.metadata.logicalHeight || 1080 };
     } else if (m.kind === 'video' || m.kind === 'image') {
       if (m.kind === 'video' && (m.metadata.colorSpace !== 'bt709' || m.metadata.colorTransfer !== 'bt709' || m.metadata.colorRange === 'pc')) throw new Error(`This SDR renderer needs tagged limited-range BT.709 video: ${file}`);
       const indexStarted = performance.now();
@@ -115,16 +127,14 @@ async function main() {
     emit({ type: 'progress', phase: 'prepare', progress: ++prepared / used.size * .1, message: `Prepared ${prepared}/${used.size} sources` });
   }
   const nativePreview = config.kind === 'preview' && config.nativePreview;
-  const audio = config.kind === 'frame' || end <= begin || nativePreview ? null : await audioMix(plan, begin, end);
+  const audio = config.kind === 'frame' || config.reviewMode === 'video' || end <= begin || nativePreview ? null : await audioMix(plan, begin, end);
   const nativeEncoder = config.mode === 'gpu' && !['frame', 'preview'].includes(config.kind) ? await require('./native/build.cjs')() : null;
   cancelCheck();
-  fs.mkdirSync(path.dirname(config.output), { recursive: true });
-  partial = path.join(path.dirname(config.output), `.${path.basename(config.output)}.${config.jobId}.partial${path.extname(config.output)}`);
   const imageSize = config.kind === 'frame' ? reviewSize(config.imageSize) : null;
   // Compose at project resolution, then resize directly into the destination volume.
   const originalFrame = imageSize && imageSize !== 'full' ? path.join(work, 'review-original.png') : null;
   const renderConfig = { ...config, project, width, height, begin, end, plan, media, graphics, ffmpeg, nativeEncoder, work, audio: audio?.output,
-    decodeStrides: config.kind === 'export' ? require('./decode-strides.cjs')(plan, media, begin, end, project.fps.num / project.fps.den) : {},
+    decodeStrides: config.kind === 'export' || review ? require('./decode-strides.cjs')(plan, media, begin, end, project.fps.num / project.fps.den) : {},
     decodedBudgetBytes: Math.min(project.cacheLimitBytes || 256 * 1024 * 1024, 512 * 1024 * 1024), partial: originalFrame || partial };
   const renderFile = path.join(work, 'renderer.json');
   if (config.kind === 'preview' && config.nativePreview) {
@@ -186,11 +196,14 @@ async function main() {
   const stats = JSON.parse(fs.readFileSync(path.join(work, 'stats.json'), 'utf8'));
   let verification = null;
   if (config.kind !== 'frame') {
-    emit({ type: 'progress', phase: 'mux', progress: .97, message: 'Combining picture and audio' });
-    await run('mux', ffmpeg, ['-hide_banner', '-y', '-r', `${project.fps.num}/${project.fps.den}`, '-i', path.join(work, 'video.h264'), '-i', audio.output, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-t', String(end - begin), '-movflags', '+faststart', partial]);
+    emit({ type: 'progress', phase: 'mux', progress: .97, message: 'Writing MP4' });
+    await run('mux', ffmpeg, ['-hide_banner', '-y', '-r', `${project.fps.num}/${project.fps.den}`, '-i', path.join(work, 'video.h264'),
+      ...(audio ? ['-i', audio.output] : []), '-map', '0:v:0', '-c:v', 'copy',
+      ...(audio ? ['-map', '1:a:0', '-c:a', 'aac', '-b:a', '192k'] : []),
+      '-t', String(end - begin), '-movflags', '+faststart', partial]);
     const mode = config.verification || 'quick';
     emit({ type: 'progress', phase: 'verify', progress: .99, message: mode === 'full' ? 'Checking container and decoding every output frame' : 'Checking output streams and timestamps' });
-    verification = await verifyOutput({ file: partial, ffprobe, run, mode, expected: { frames: stats.frames, width, height, fps: project.fps.num / project.fps.den, duration: end - begin } });
+    verification = await verifyOutput({ file: partial, ffprobe, run, mode, expected: { frames: stats.frames, width, height, audio: config.reviewMode !== 'video', fps: project.fps.num / project.fps.den, duration: end - begin } });
   }
   let imageDimensions = {};
   if (config.kind === 'frame') {

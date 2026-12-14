@@ -14,6 +14,18 @@ project state, and command output contracts are unchanged.
 
 ## Output tokens
 
+`af-clip review` waits by default. Completed reviews return job ID, kind,
+status, absolute output path, project revision, sequence ID and exact
+half-open timeline range. Video adds dimensions, frame rate and frame count.
+`audioClips` counts inputs to the mix, including zero for a silent bed. It is
+absent with `--no-audio`. `--audio-only` omits picture fields. Use `--full` for
+the complete job and render statistics. Pending, failed and cancelled jobs
+retain their normal status and diagnostics. Invalid ranges include `timelineEnd`.
+
+Measured with `tiktoken` / `o200k_base` on one second of a 720p24 project
+using generated cache paths on Windows, the MP4 with sound took 153 tokens,
+picture alone 145, WAV 125 and focused review help 191.
+
 `af-clip preview <project-dir>` returns the player window's process ID once it opens.
 A six-digit PID takes 12 tokens for the complete response with `o200k_base`.
 

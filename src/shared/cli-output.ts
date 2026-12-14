@@ -61,6 +61,11 @@ export function compactResult(value:any):any {
   out.metadata=metadata;
  }
  if(value.id&&value.kind&&['queued','running','completed','failed','cancelled','cancelling'].includes(value.status)){
+  if(value.kind==='review'&&value.status==='completed'){
+   const {id,kind,status,output,projectRevision,sequenceId,range,width,height,frameRate,frames}=value;
+   return {id,kind,status,output,projectRevision,sequenceId,range,width,height,frameRate,frames,
+    audioClips:value.reviewMode==='video'?undefined:value.stats.audioClips};
+  }
   omit('queuePosition',null);
   if(value.status==='completed'){omit('progress',1);if(['Ready','completed'].includes(value.phase))delete out.phase;}
  }

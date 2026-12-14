@@ -17,6 +17,7 @@ const REFERENCE=`AFClip first editing slice. Every command prints JSON except he
   af-clip collect <project-dir> <new-folder> [--revision N]
   af-clip inspect <project-dir> [--id ID | --collection NAME | --since REVISION]
   af-clip preview <project-dir>
+  af-clip review <project-dir> [output.mp4|output.wav] --start SEC (--end SEC | --duration SEC) [--no-audio | --audio-only] [--image-size low|review|high|full] [--verify quick|full] [--wait false]
   af-clip endpoint <project-dir>
   af-clip agent <project-dir> [list|context|providers|settings|create|send|read|respond|stop|settle] [ID] [--text TEXT | --file JSON] [--offset N --limit N]
   af-clip generation-start <project-dir> [clip-id] --type music|sfx|speech --text TEXT [--file TEXT_FILE] [--track ID --start SEC --duration SEC] [--voice ID] [--add-video --refresh-video] [--wait]
@@ -129,6 +130,10 @@ Sequence operations are undoable. apply accepts {op:"sequence-copy",name?},
 Default output omits inactive timeline bodies. inspect --id SEQUENCE_ID --full includes an inactive timeline;
 the active timeline remains in the top-level project arrays. sequences lists IDs, names and revisions.
 The engine keeps session undo for five idle minutes; close ends that session.
+Review waits for a local MP4 of the active sequence with mixed audio. --no-audio omits the track. --audio-only writes stereo WAV without rendering video.
+End is exclusive. Add start to file timestamps for timeline time. Rendering temporarily locks edits.
+Read result.output (absolute path, defaults to cache/reviews/). --wait false returns a job for status or cancel.
+Video keeps project fps. Longest edge in pixels is low 512, review 768 (default), high 1024 or full project size, without upscaling.
 Frame PNGs default to a 768px longest edge; --image-size low caps at 512px, high caps at 1024px, full keeps project resolution. No upscaling.
 Export verification defaults to quick container/timestamp checks. --verify full also decodes every output frame.
 Render progress is available through status and /v1/events. --wait exits nonzero on failure.
@@ -149,7 +154,8 @@ JSON output; --full includes raw data, --pretty indents. Edits return changes.
  const lines=usage.filter(line=>line.trim().split(' ')[1].split('|').includes(topic));
  if(!lines.length)throw new Error(`Unknown command: ${topic}`);
  let notes='';
- if(topic==='preview')return lines.join('\n')+"\nOpen or refresh this project's compact player and return its process ID. Choose Open editor to edit at the current playhead.\n";
+ if(topic==='preview')return lines.join('\n')+"\nOpen or refresh this project's compact player and return its process ID. Choose Open editor to edit at the current playhead. Use review for a headless excerpt.\n";
+ if(topic==='review')notes=section('Review waits','Frame PNGs');
  if(topic.startsWith('generation-'))notes='Generation uses the ElevenLabs key saved in API settings, including headless CLI calls. New slots require --track, --start and --duration. Existing clip-id generates another take; unspecified settings are reused. One paid request per submission; no automatic retries. Music: 3-600 seconds, SFX: 0.5-30 seconds. Speech requires --voice and literal dialogue. --add-video is Music only; --add-video false clears it. First completed take enters the mix automatically; select switches the mix. Accept creates normal audio and removes alternatives, with session Undo. --extend permits overlong Speech only into empty space. --wait returns final status and exits nonzero on failure. Status defaults to 30 slots, max 100; voices returns up to 100 with nextPageToken.\n';
  if(topic==='agent')notes='Local agent conversations use installed Codex/Claude logins. context returns the last GUI snapshot (receivedAt) and active discussions, not a guaranteed live selection. list returns up to 50 discussion summaries (max 100); nextOffset continues. --full includes transcripts/settings. read ID returns 20 messages (max 100); nextOffset continues. Tool output is summarized to its command; --full retains complete diagnostics. create/send/settings/respond accept --file JSON. create: {provider:codex|claude,anchor:{kind,items:[{kind,id}],trackId?,time?:{num,den}},context:{}}. send: {id,text,context?,images?:[{dataUrl,name}]}. respond: {id,requestId,answer}. settings: {providers:{codex|claude:{executable?,model?,effort?,access?,delivery:steer|queue}}}. Model/thinking/access are copied into new chats; delivery is read for each message. stop interrupts; settle requires idle/stopped and deletes AFClip image copies. All editing still uses the ordinary CLI.\n';
  if(topic==='apply')notes=section('Batch:', 'Folders contain')+section('Apply supports','The engine keeps');

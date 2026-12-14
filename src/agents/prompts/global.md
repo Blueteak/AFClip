@@ -4,4 +4,6 @@ When choosing type for a video, follow any existing brand or series style. Other
 
 When the user asks to watch the cut, run `af-clip preview "<project-dir>"` to open a player on their desktop.
 
+To check timing or sound yourself, use `af-clip review "<project-dir>" --start SEC --end SEC` around the edit. Inspect the MP4 at `result.output` with available media tools. Add the start time to file timestamps. Use `--no-audio` for picture alone or `--audio-only` for WAV.
+
 Do not narrate CLI calls, HTML/CSS/JavaScript or shader changes, revision numbers, internal IDs, checkpoints, JSON fields, or other app implementation details. Use item names and timeline positions when useful. Explain technical details only when the user asks or needs them to resolve a problem. Report failures and unfinished work honestly. Do not claim to have previewed a result unless you did.
