@@ -12,7 +12,7 @@ if (config.mode === 'software') app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('force-device-scale-factor', '1');
 app.commandLine.appendSwitch('force-color-profile', 'srgb');
 app.commandLine.appendSwitch('force_high_performance_gpu');
-app.setPath('userData', path.join(config.work, 'profile'));
+app.setPath('userData', config.profileDir || path.join(config.work, 'profile'));
 protocol.registerSchemesAsPrivileged([{ scheme: 'afclip-graphic', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } }]);
 const emit = data => process.stdout.write(JSON.stringify(data) + '\n');
 const stats = { frames: 0, peakDecodedBytes: 0, peakDecoders: 0, peakChromiumWorkingSetBytes: 0, fullFrameReadback: !shared, rejectedPaints: 0 };
@@ -33,13 +33,15 @@ async function main() {
   const raster=require('./asset-raster.cjs')(()=>config.graphics);
   ipcMain.handle('afclip:asset-raster',(_event,data)=>raster.render(data));
   let encoded;
+  const segments = Array.isArray(config.segments) && config.segments.length ? config.segments : null;
   if (shared) {
     const ready = reply();
     encoder = spawn(config.nativeEncoder, [String(process.pid), String(width), String(height), String(config.project.fps.num), String(config.project.fps.den), '8'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-    encoder.stderr.pipe(fs.createWriteStream(path.join(config.work, 'native.log')));
+    encoder.stderr.pipe(fs.createWriteStream(config.nativeLog || path.join(config.work, 'native.log')));
     encoder.stdin.on('error', fail); encoder.on('error', fail); encoder.on('exit', code => { if (!shuttingDown) fail(new Error(`NVENC helper exited ${code}; inspect native.log`)); });
     createInterface({ input: encoder.stdout }).on('line', line => { try { const r = JSON.parse(line), request = waiting; waiting = null; if (!request) throw new Error('Unexpected encoder reply'); request.resolve(r); } catch (e) { fail(e); } });
-    await ready; await command(`start ${JSON.stringify(path.join(config.work, 'video.h264').replaceAll('\\', '/'))}`);
+    await ready;
+    if (!segments) await command(`start ${JSON.stringify(path.join(config.work, 'video.h264').replaceAll('\\', '/'))}`);
   } else if (config.kind !== 'frame') {
     // The raw H.264 mux path assigns frame timestamps. Disable reordering so
     // presentation and decode order agree, including the first/last range frames.
@@ -87,29 +89,44 @@ async function main() {
   await bounded(win.webContents.executeJavaScript('window.ready'), 20000, 'Graphic assets');
   const fps = config.project.fps.num / config.project.fps.den;
   const total = config.kind === 'frame' ? 1 : Math.ceil((config.end - config.begin) * fps - 1e-8), start = performance.now();
-  for (let frame = 0; frame < total; frame++) {
-    const time = config.begin + frame / fps, wanted = ++token;
-    let timer;
-    const painted = new Promise((resolve, reject) => { timer = setTimeout(() => { pending = null; reject(new Error(`Frame ${frame} timed out`)); }, 30000); pending = { token: wanted, resolve, reject }; }); painted.catch(() => {});
-    let result;
-    try {
-      const decoderStats = await win.webContents.executeJavaScript(`window.renderFrame(${JSON.stringify(at(config.plan, time))},${wanted})`);
-      Object.assign(stats, decoderStats); result = await painted;
-    } finally { clearTimeout(timer); }
-    if (shared && result.frame !== frame) throw new Error(`Encoded frame order mismatch at ${frame}`);
-    if (config.kind === 'frame') fs.writeFileSync(config.partial, result.image.crop({ x: 0, y: 0, width, height }).toPNG());
-    else if (!shared) await new Promise((resolve, reject) => encoder.stdin.write(result.bytes, e => e ? reject(e) : resolve()));
-    stats.frames++;
-    if (frame % 15 === 0 || frame === total - 1) {
-      stats.peakChromiumWorkingSetBytes = Math.max(stats.peakChromiumWorkingSetBytes, app.getAppMetrics().reduce((sum, p) => sum + (p.memory?.workingSetSize || 0) * 1024, 0));
-      emit({ type: 'progress', phase: 'render', progress: .1 + .85 * (frame + 1) / total, frame: frame + 1, totalFrames: total, fps: (frame + 1) * 1000 / (performance.now() - start), message: `Rendering ${frame + 1}/${total}` });
+  const planSegments = segments || [{ start: 0, count: total, out: path.join(config.work, 'video.h264') }];
+  const plannedFrames = planSegments.reduce((sum, s) => sum + s.count, 0);
+  let doneFrames = 0;
+  for (const seg of planSegments) {
+    if (shared && segments) await command(`start ${JSON.stringify(seg.out.replaceAll('\\', '/'))}`);
+    for (let localFrame = 0; localFrame < seg.count; localFrame++) {
+      const frame = seg.start + localFrame;
+      const time = config.begin + frame / fps, wanted = ++token;
+      let timer;
+      const painted = new Promise((resolve, reject) => { timer = setTimeout(() => { pending = null; reject(new Error(`Frame ${frame} timed out`)); }, 30000); pending = { token: wanted, resolve, reject }; }); painted.catch(() => {});
+      let result;
+      try {
+        const decoderStats = await win.webContents.executeJavaScript(`window.renderFrame(${JSON.stringify(at(config.plan, time))},${wanted})`);
+        Object.assign(stats, decoderStats); result = await painted;
+      } finally { clearTimeout(timer); }
+      if (shared && result.frame !== localFrame) throw new Error(`Encoded frame order mismatch at ${frame}`);
+      if (config.kind === 'frame') fs.writeFileSync(config.partial, result.image.crop({ x: 0, y: 0, width, height }).toPNG());
+      else if (!shared) await new Promise((resolve, reject) => encoder.stdin.write(result.bytes, e => e ? reject(e) : resolve()));
+      stats.frames++; doneFrames++;
+      if (!segments && (frame % 15 === 0 || frame === total - 1)) {
+        stats.peakChromiumWorkingSetBytes = Math.max(stats.peakChromiumWorkingSetBytes, app.getAppMetrics().reduce((sum, p) => sum + (p.memory?.workingSetSize || 0) * 1024, 0));
+        emit({ type: 'progress', phase: 'render', progress: .1 + .85 * (frame + 1) / total, frame: frame + 1, totalFrames: total, fps: (frame + 1) * 1000 / (performance.now() - start), message: `Rendering ${frame + 1}/${total}` });
+      }
+    }
+    if (shared && segments) {
+      const ended = await command('end');
+      if (ended.frames !== seg.count) throw new Error(`NVENC segment frame count mismatch (${ended.frames} !== ${seg.count})`);
     }
   }
+  if (segments) stats.peakChromiumWorkingSetBytes = Math.max(stats.peakChromiumWorkingSetBytes, app.getAppMetrics().reduce((sum, p) => sum + (p.memory?.workingSetSize || 0) * 1024, 0));
   await win.webContents.executeJavaScript('window.afclipFrames.close()');
-  if (shared) { const ended = await command('end'); if (ended.frames !== total) throw new Error('NVENC frame count mismatch'); shuttingDown = true; encoder.stdin.end(); }
+  if (shared) {
+    if (!segments) { const ended = await command('end'); if (ended.frames !== total) throw new Error('NVENC frame count mismatch'); }
+    shuttingDown = true; encoder.stdin.end();
+  }
   else if (encoded) { encoder.stdin.end(); await encoded; }
-  stats.renderMs = performance.now() - start; stats.renderFps = total * 1000 / stats.renderMs;
-  fs.writeFileSync(path.join(config.work, 'stats.json'), JSON.stringify(stats, null, 2));
+  stats.renderMs = performance.now() - start; stats.renderFps = plannedFrames * 1000 / stats.renderMs;
+  fs.writeFileSync(config.statsFile || path.join(config.work, 'stats.json'), JSON.stringify(stats, null, 2));
   win.destroy(); app.exit(0);
 }
 main().catch(e => { shuttingDown = true; encoder?.kill(); queuedTexture?.release(); if (win && !win.isDestroyed()) win.destroy(); console.error(e.stack); app.exit(1); });

@@ -72,7 +72,7 @@ function error(res:http.ServerResponse,e:any){res.writeHead(e.code==='CONFLICT'|
 function startRender(command:any){
  state.requireUnlocked();
  const kind=command.kind||'export',review=kind==='review',verification=command.verification??'quick';
- const software=review||(process.platform==='darwin'&&kind==='export');
+ const software=process.platform==='darwin'&&(kind==='export'||review);
  const mode=command.mode||(software?'software':'gpu');
  assert(['quick','full'].includes(verification),'Verification must be quick or full');
  assert(['export','frame','review'].includes(kind)&&['gpu','software'].includes(mode),'Unsupported render kind or mode');
@@ -80,7 +80,6 @@ function startRender(command:any){
  if(review){
   assert(command.range,'Review requires a timeline range');
   assert(['both','audio','video'].includes(reviewMode),'Invalid review mode');
-  assert(mode==='software','Review uses software rendering');
  }
  const id=`job_${randomUUID().replaceAll('-','')}`;
  const extension=kind==='frame'?'.png':reviewMode==='audio'?'.wav':'.mp4';

@@ -87,7 +87,7 @@ async function fadeCommand(ep:any,id:string|undefined,options:Record<string,stri
 async function renderCommand(ep:any,kind:string,paths:string[],options:Record<string,string|boolean>){
  const review=kind==='review',frame=kind==='frame';
  if(review){
-  const allowed=['start','end','duration','no-audio','audio-only','image-size','verify','wait','full','pretty'];
+  const allowed=['start','end','duration','no-audio','audio-only','image-size','mode','verify','wait','full','pretty'];
   for(const key of Object.keys(options))assert(allowed.includes(key),`Unknown review option --${key}`);
   assert(paths.length<=1,'Review takes at most one output path');
   const hasEnd=options.end!==undefined,hasDuration=options.duration!==undefined;
@@ -113,8 +113,10 @@ async function renderCommand(ep:any,kind:string,paths:string[],options:Record<st
   reviewMode:review?(options['audio-only']?'audio':options['no-audio']?'video':'both'):undefined
  });
  if(options.wait??review){
+  let delay=25;
   while(['running','cancelling'].includes(job.status)){
-   await new Promise(resolve=>setTimeout(resolve,100));
+   await new Promise(resolve=>setTimeout(resolve,delay));
+   delay=Math.min(100,delay*2);
    job=await request(ep,'/command',{command:'status',jobId:job.id});
   }
   if(job.status!=='completed')process.exitCode=1;

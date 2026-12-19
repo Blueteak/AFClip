@@ -2,6 +2,7 @@ const runtime = require('../shared/runtime.cjs');
 const lifecycle = require('../shared/lifecycle.cjs');
 // A disposable Node worker owns media subprocesses. The project engine remains independent.
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const { performance } = require('node:perf_hooks');
@@ -13,6 +14,7 @@ const { verifyOutput } = require('./verify.cjs');
 const { reviewSize, reviewFilter, reviewDimensions } = require('../shared/review-image.cjs');
 const config = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const work = path.join(path.dirname(process.argv[2]), 'render');
+const scratch = path.join(os.tmpdir(), `afclip-render-${config.jobId || process.pid}`);
 const children = new Set(); let cancelled = false, partial;
 const emit = data => process.stdout.write(JSON.stringify(data) + '\n');
 function cancelCheck() { if (cancelled || fs.existsSync(config.cancelFile)) { cancelled = true; throw Object.assign(new Error('Render cancelled'), { code: 'CANCELLED' }); } }
@@ -38,7 +40,7 @@ async function measure(inputs) {
   const reading = s => Number.isFinite(Number(s)) ? Number(s) : null;
   return {integratedLUFS:reading(report.input_i),truePeakDbTP:reading(report.input_tp)};
 }
-async function audioMix(plan, begin, end, output = path.join(work, 'audio.wav')) {
+async function audioMix(plan, begin, end, output = path.join(work, 'audio.wav'), aac = false) {
   const args = ['-hide_banner', '-y'], filters = [], names = [], voices = [], beds = [];
   const duck = plan.clips.some(c=>c.audio?.mix==='voice') && plan.clips.some(c=>c.audio?.mix==='duck');
   const requested = begin;
@@ -80,17 +82,18 @@ async function audioMix(plan, begin, end, output = path.join(work, 'audio.wav'))
       '[bed][key]sidechaincompress=threshold=0.025:ratio=6:attack=12:release=240[ducked]');
     names.push('[voice]','[ducked]');
   } else names.push(...voices,...beds);
-  if (!n) await run('audio', ffmpeg, ['-hide_banner', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', String(end - requested), '-c:a', 'pcm_s16le', output]);
+  const codec = aac ? ['-c:a', 'aac', '-b:a', '192k'] : ['-c:a', 'pcm_s16le'];
+  if (!n) await run('audio', ffmpeg, ['-hide_banner', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', String(end - requested), ...codec, output]);
   else {
     filters.push(`${names.join('')}amix=inputs=${names.length}:normalize=0:duration=longest,${trim},alimiter=limit=0.95:level=0:latency=1,atrim=start=${requested-begin},asetpts=PTS-STARTPTS[mix]`);
     const filterFile = path.join(work, 'audio-filter.txt'); fs.writeFileSync(filterFile, filters.join(';'));
-    await run('audio', ffmpeg, [...args, '-filter_complex_script', filterFile, '-map', '[mix]', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', output]);
+    await run('audio', ffmpeg, [...args, '-filter_complex_script', filterFile, '-map', '[mix]', '-ar', '48000', '-ac', '2', ...codec, output]);
   }
-  return { output, clips: inRange };
+  return { output, clips: inRange, aac };
 }
 async function main() {
   await lifecycle.register(config.kind === 'preview' || config.kind === 'preview-audio' ? 'preview' : 'render', {busy: () => !['preview','preview-audio'].includes(config.kind), close: () => {cancelled=true; fs.writeFileSync(config.cancelFile,''); for (const child of children) kill(child);}});
-  fs.mkdirSync(work, { recursive: true }); cancelCheck();
+  fs.mkdirSync(work, { recursive: true }); fs.mkdirSync(scratch, { recursive: true }); cancelCheck();
   const started = performance.now(), project = config.project, plan = compile(project);
   if (config.kind === 'preview-audio') {
     const audio = await audioMix(plan, 0, plan.duration);
@@ -182,7 +185,10 @@ async function main() {
   }
   const indexMs = pictures.length ? performance.now() - indexStarted : 0;
   const nativePreview = config.kind === 'preview' && config.nativePreview;
-  const audio = config.kind === 'frame' || config.reviewMode === 'video' || end <= begin || nativePreview ? null : await audioMix(plan, begin, end);
+  const needsAudio = !(config.kind === 'frame' || config.reviewMode === 'video' || end <= begin || nativePreview);
+  const directAac = needsAudio && config.kind !== 'preview';
+  const audioPromise = needsAudio ? audioMix(plan, begin, end, path.join(directAac ? scratch : work, directAac ? 'audio.m4a' : 'audio.wav'), directAac) : Promise.resolve(null);
+  const audio = config.kind === 'preview' ? await audioPromise : null;
   const nativeEncoder = config.mode === 'gpu' && !['frame', 'preview'].includes(config.kind) ? await require('./native/build.cjs')() : null;
   cancelCheck();
   const imageSize = config.kind === 'frame' ? reviewSize(config.imageSize) : null;
@@ -244,17 +250,26 @@ async function main() {
     finally { socket?.destroy(); server.close(); }
     return;
   }
-  fs.writeFileSync(renderFile, JSON.stringify(renderConfig));
-  const launch=runtime.electron('render',[renderFile]);
-  await run('renderer', launch.binary, launch.args, false, true);
+  let stats = null;
+  if (config.mode === 'gpu' && process.platform === 'win32' && ['export', 'review'].includes(config.kind)) {
+    const { renderFastExport } = require('./fast-export.cjs');
+    stats = await renderFastExport({ config, renderConfig, work, scratch, ffmpeg, run, emit, cancelCheck });
+  }
+  if (!stats) {
+    fs.writeFileSync(renderFile, JSON.stringify({ ...renderConfig, profileDir: path.join(scratch, 'profile') }));
+    const launch=runtime.electron('render',[renderFile]);
+    await run('renderer', launch.binary, launch.args, false, true);
+    cancelCheck();
+    stats = JSON.parse(fs.readFileSync(path.join(work, 'stats.json'), 'utf8'));
+  }
+  const mixedAudio = await audioPromise;
   cancelCheck();
-  const stats = JSON.parse(fs.readFileSync(path.join(work, 'stats.json'), 'utf8'));
   let verification = null;
   if (config.kind !== 'frame') {
     emit({ type: 'progress', phase: 'mux', progress: .97, message: 'Writing MP4' });
-    await run('mux', ffmpeg, ['-hide_banner', '-y', '-r', `${project.fps.num}/${project.fps.den}`, '-i', path.join(work, 'video.h264'),
-      ...(audio ? ['-i', audio.output] : []), '-map', '0:v:0', '-c:v', 'copy',
-      ...(audio ? ['-map', '1:a:0', '-c:a', 'aac', '-b:a', '192k'] : []),
+    await run('mux', ffmpeg, ['-hide_banner', '-y', '-r', `${project.fps.num}/${project.fps.den}`, '-i', stats.videoPath || path.join(work, 'video.h264'),
+      ...(mixedAudio ? ['-i', mixedAudio.output] : []), '-map', '0:v:0', '-c:v', 'copy',
+      ...(mixedAudio ? ['-map', '1:a:0', ...(mixedAudio.aac ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '192k'])] : []),
       '-t', String(end - begin), '-movflags', '+faststart', partial]);
     const mode = config.verification || 'quick';
     emit({ type: 'progress', phase: 'verify', progress: .99, message: mode === 'full' ? 'Checking container and decoding every output frame' : 'Checking output streams and timestamps' });
@@ -270,19 +285,23 @@ async function main() {
   }
   cancelCheck(); fs.renameSync(partial, config.output); partial = null;
   const wallMs = performance.now() - started;
+  const sourceDecode = stats.fastPath?.gpuFrames ? (stats.fastPath.chromiumFrames ? 'hybrid-cuda' : 'cuda') : 'software';
+  const encoderName = config.kind === 'frame' ? 'png' : stats.fastPath?.gpuFrames ? (stats.fastPath.chromiumFrames ? 'NVENC Hybrid' : 'NVENC CUDA') : config.mode === 'gpu' ? 'NVENC D3D11' : 'libx264';
   emit({ type: 'complete', output: config.output, kind: config.kind, width, height, ...imageDimensions, frameTime: config.frameTime, duration: end - begin, frames: stats.frames,
-    stats: { ...stats, wallMs, verification, indexCacheHits, indexMs, indexing, audioClips: audio?.clips || 0, sourceDecode: 'software', composition: config.mode, encoder: config.kind === 'frame' ? 'png' : config.mode === 'gpu' ? 'NVENC D3D11' : 'libx264', rawFrameCacheBytes: 0 } });
+    stats: { ...stats, wallMs, verification, indexCacheHits, indexMs, indexing, audioClips: mixedAudio?.clips || 0, sourceDecode, composition: config.mode, encoder: encoderName, rawFrameCacheBytes: 0 } });
 }
 function cleanIntermediates() {
   // All targets are fixed children of this job's resolved render directory.
   const root = path.resolve(work);
-  const pcm=fs.existsSync(root)?fs.readdirSync(root).filter(name=>/^clip-\d+\.f32$/.test(name)):[];
-  for (const name of [...pcm,'decoded.f32','audio.wav', 'video.h264', 'review-original.png', 'graphics', 'profile']) {
+  const dynamic = fs.existsSync(root) ? fs.readdirSync(root).filter(name => /^(clip-\d+\.f32|profile-\d+)$/.test(name)) : [];
+  for (const name of [...dynamic, 'decoded.f32', 'audio.wav', 'audio.m4a', 'video.h264', 'segments', 'review-original.png', 'graphics', 'profile']) {
     const target = path.resolve(root, name);
     if (!target.startsWith(root + path.sep)) continue;
     try { fs.rmSync(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); }
     catch (e) { console.error(`Temporary cleanup: ${e.message}`); }
   }
+  try { fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); }
+  catch (e) { console.error(`Scratch cleanup: ${e.message}`); }
 }
 main().catch(e => {
   for (const child of children) kill(child);
