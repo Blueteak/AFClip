@@ -45,10 +45,16 @@ export class Operations {
     if(c.collection){this.db.get(c.collection,'collection');clauses.push('i.id IN (SELECT id FROM search_members WHERE collection=?)');params.push(c.collection);}
     if(c.minDuration!==undefined){clauses.push('i.duration>=?');params.push(Number(c.minDuration));}
     if(c.maxDuration!==undefined){clauses.push('i.duration<=?');params.push(Number(c.maxDuration));}
-    const matches=`FROM ${textSearch?'search_text JOIN search_items i ON i.rowid=search_text.rowid':'search_items i'} WHERE ${clauses.join(' AND ')}`;
-    // Group before pagination so matching annotations neither duplicate clips nor consume page slots.
+    let matches=`FROM ${textSearch?'search_text JOIN search_items i ON i.rowid=search_text.rowid':'search_items i'} WHERE ${clauses.join(' AND ')}`;
+    if(c.groupByAsset&&!c.assetsOnly){
+      // Ranges inherit folder, kind and deletion state. Only gather parent IDs
+      // when a filter can match a range independently of its asset.
+      matches=c.q||c.tag||c.collection||c.minDuration!==undefined||c.maxDuration!==undefined
+        ? `FROM search_items i WHERE i.type='asset' AND i.id IN (SELECT i.assetId ${matches})`
+        : `${matches} AND i.type='asset'`;
+    }
     const query=c.groupByAsset
-      ? `SELECT a.id,(SELECT COUNT(*) FROM search_items r WHERE r.assetId=a.id AND r.type='range') annotationCount FROM search_items a WHERE a.type='asset' AND a.id IN (SELECT i.assetId ${matches}) ORDER BY a.name,a.id LIMIT ? OFFSET ?`
+      ? `SELECT i.id,(SELECT COUNT(*) FROM search_items r WHERE r.assetId=i.id AND r.type='range') annotationCount ${matches} ORDER BY i.name,i.id LIMIT ? OFFSET ?`
       : `SELECT i.id ${matches} ORDER BY ${textSearch?'search_text.rowid':'i.name,i.id'} LIMIT ? OFFSET ?`;
     const rows=this.db.db.prepare(query).all(...params,limit+1,offset) as any[];
     const more=rows.length>limit;return {libraryId:this.db.meta('id'),revision:this.db.meta('revision'),items:rows.slice(0,limit).map(r=>({...(c.compact?this.summary(r.id):this.inspect(r.id,{relationships:false})),...(c.groupByAsset?{annotationCount:r.annotationCount}:{})})),offset,nextOffset:more?offset+limit:null,complete:!more,elapsedMs:performance.now()-start};
