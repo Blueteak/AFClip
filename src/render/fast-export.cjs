@@ -14,7 +14,8 @@ const runtime = require('../shared/runtime.cjs');
 const { at } = require('./timeline.cjs');
 const { frameIndex } = require('./decoder.cjs');
 const { renderNativePlan } = require('./native/daemon.cjs');
-const { rasterGraphics } = require('./graphic-daemon.cjs');
+const buildCompositor = require('./native/build-compositor.cjs');
+const { streamGraphicChunk } = require('./graphic-daemon.cjs');
 
 const MAX_NATIVE_WORKERS = 3;
 const MAX_CHROMIUM_WORKERS = 3;
@@ -208,13 +209,7 @@ async function renderFastExport({ config, renderConfig, work, scratch, run, emit
   const started = performance.now();
   const isReview = config.kind === 'review';
   const tempRoot = scratch || work;
-  // First pass with graphic overlays enabled; if a full-res export has > 90 graphic
-  // frames, zero-readback shared-texture Chromium+NVENC workers avoid multi-GB CPU
-  // overlay readbacks and run concurrently with the native GPU daemon for non-graphic spans.
-  let classified = classifySegments({ ...renderConfig, allowGraphicOverlay: true });
-  if (!isReview && classified.graphicRequests.length > 90) {
-    classified = classifySegments({ ...renderConfig, allowGraphicOverlay: false });
-  }
+  const classified = classifySegments({ ...renderConfig, allowGraphicOverlay: true });
   const { total, segments, frameLayers, graphicRequests } = classified;
 
   const nativeSegs = segments.filter(s => s.type === 'native');
@@ -256,42 +251,50 @@ async function renderFastExport({ config, renderConfig, work, scratch, run, emit
     });
   };
 
-  emit({ type: 'progress', phase: 'render', progress: 0.1, frame: 0, totalFrames: total, message: `Native GPU fast-path (${gpuFrames}/${total} VRAM frames, ${graphicRequests.length} graphic overlays)` });
+  emit({ type: 'progress', phase: 'render', progress: 0.1, frame: 0, totalFrames: total, message: `Native GPU fast-path (${gpuFrames}/${total} VRAM frames, ${graphicRequests.length} shared-texture graphic overlays)` });
 
-  // Phase 3: Rasterize ONLY transparent graphic overlays via warm Electron daemon.
-  let overlayData = null;
-  let graphicStats = null;
-  if (graphicRequests.length) {
-    const usedClipIds = new Set();
-    for (const req of graphicRequests) {
-      for (const it of req.items) usedClipIds.add(it.clipId);
-    }
-    const graphicClips = renderConfig.project.clips
-      .filter(c => usedClipIds.has(c.id))
-      .map(c => ({ id: c.id, mediaId: c.mediaId }));
-    const packFile = path.join(segDir, 'overlays.bin');
-    const res = await rasterGraphics({
-      width: renderConfig.width,
-      height: renderConfig.height,
-      logicalWidth: renderConfig.project.resolution.width,
-      logicalHeight: renderConfig.project.resolution.height,
-      graphics: renderConfig.graphics,
-      clips: graphicClips,
-      frames: graphicRequests,
-      packFile
-    });
-    cancelCheck();
-    overlayData = { packFile, overlays: res.overlays, frameMap: res.frameMap };
-    graphicStats = { frames: res.totalCount, unique: res.uniqueCount, ms: Math.round(res.ms) };
-  }
+  const graphicByFrame = new Map(graphicRequests.map(g => [g.frame, g.items]));
+  const exePath = graphicRequests.length ? await buildCompositor() : null;
 
   for (const chunk of nativeChunks) {
-    writeNativePlanFile({ planFile: chunk.planFile, outH264: chunk.out, chunk, frameLayers, renderConfig, isReview, overlayData });
+    writeNativePlanFile({ planFile: chunk.planFile, outH264: chunk.out, chunk, frameLayers, renderConfig, isReview, overlayData: null });
   }
 
+  let sharedOverlayFrames = 0;
+  let sharedOverlayChunks = 0;
   const nativePromise = Promise.all(nativeChunks.map(async chunk => {
     cancelCheck();
-    const res = await renderNativePlan(chunk.planFile);
+    const chunkGraphics = [];
+    const usedClipIds = new Set();
+    for (let f = chunk.start; f < chunk.start + chunk.count; f++) {
+      const items = graphicByFrame.get(f);
+      if (items) {
+        chunkGraphics.push({ localFrame: f - chunk.start, items });
+        for (const it of items) usedClipIds.add(it.clipId);
+      }
+    }
+    let res;
+    if (chunkGraphics.length) {
+      sharedOverlayFrames += chunkGraphics.length;
+      sharedOverlayChunks++;
+      const clips = renderConfig.project.clips
+        .filter(c => usedClipIds.has(c.id))
+        .map(c => ({ id: c.id, mediaId: c.mediaId }));
+      res = await streamGraphicChunk({
+        exePath,
+        planPath: chunk.planFile,
+        width: renderConfig.width,
+        height: renderConfig.height,
+        logicalWidth: renderConfig.project.resolution.width,
+        logicalHeight: renderConfig.project.resolution.height,
+        graphics: renderConfig.graphics,
+        clips,
+        graphicFrames: chunkGraphics,
+        totalFrames: chunk.count
+      });
+    } else {
+      res = await renderNativePlan(chunk.planFile);
+    }
     if (!res?.ok) throw new Error('Native GPU daemon unavailable');
     if (res.frames !== chunk.count) throw new Error(`Native GPU frame count mismatch (${res.frames} !== ${chunk.count})`);
     report(chunk.count);
@@ -355,7 +358,7 @@ async function renderFastExport({ config, renderConfig, work, scratch, run, emit
       chromiumFrames,
       nativeChunks: nativeChunks.length,
       chromiumWorkers: chromiumBatches.length,
-      graphicOverlay: graphicStats
+      sharedOverlay: sharedOverlayFrames ? { frames: sharedOverlayFrames, chunks: sharedOverlayChunks } : null
     }
   };
 }

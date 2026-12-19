@@ -1,9 +1,11 @@
 <!doctype html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; frame-src afclip-graphic:;">
 <style>
-*{box-sizing:border-box}html,body{margin:0;background:transparent;overflow:hidden}#stage{position:relative;overflow:hidden;background:transparent}.layer{position:absolute;inset:0;transform-origin:center;display:none}.layer iframe{position:absolute;left:50%;top:50%;border:0;transform-origin:center}#token{position:absolute;right:0;width:8px;height:8px}
-</style></head><body><div id="stage"></div><div id="token"></div><script src="../shared/asset.cjs"></script><script>
+*{box-sizing:border-box}html,body{margin:0;background:transparent;overflow:hidden}#stage{position:relative;overflow:hidden;background:transparent}#stage-canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.layer{position:absolute;inset:0;transform-origin:center;display:none}.layer iframe{position:absolute;left:50%;top:50%;border:0;transform-origin:center}#token{position:absolute;right:0;width:8px;height:8px}
+</style></head><body><div id="stage"></div><canvas id="stage-canvas"></canvas><div id="token"></div><script src="../shared/asset.cjs"></script><script>
 const stage = document.getElementById('stage');
+const stageCanvas = document.getElementById('stage-canvas');
+const stageCtx = stageCanvas.getContext('2d');
 const tokenEl = document.getElementById('token');
 const layers = new Map();
 const pending = new Map();
@@ -32,6 +34,10 @@ window.initJob = async (cfg) => {
   stage.style.transformOrigin = 'top left';
   stage.style.transform = `scale(${cfg.width / cfg.logicalWidth},${cfg.height / cfg.logicalHeight})`;
   tokenEl.style.top = cfg.height + 'px';
+  stageCanvas.width = cfg.width;
+  stageCanvas.height = cfg.height;
+  stageCanvas.style.width = cfg.width + 'px';
+  stageCanvas.style.height = cfg.height + 'px';
   outCanvas = new OffscreenCanvas(cfg.width, cfg.height);
   outCtx = outCanvas.getContext('2d', { willReadFrequently: true });
 
@@ -158,6 +164,60 @@ window.renderCanvasBatch = async (frames, packPath, startOvId) => {
     if (opened) window.afclipOverlayIO.close();
     throw e;
   }
+};
+
+// Zero-copy shared-texture render: draws canvas-returning assets directly onto
+// #stage-canvas (no rAF needed; same document as #token) or DOM graphics onto
+// #stage (2 rAFs), then paints #token so gpu-compositor.exe composites in VRAM.
+window.renderSharedFrame = async (items, token) => {
+  for (const { layer } of layers.values()) layer.style.display = 'none';
+  stageCtx.clearRect(0, 0, setup.width, setup.height);
+  const allAsset = items.every(i => layers.get(i.clipId)?.graphic.asset);
+  if (allAsset) {
+    const bitmaps = await Promise.all(items.map(i => callGraphic(layers.get(i.clipId), i, true)));
+    if (bitmaps.every(Boolean)) {
+      const w = setup.width, h = setup.height, lw = setup.logicalWidth, lh = setup.logicalHeight;
+      const sx = w / lw, sy = h / lh;
+      for (let k = 0; k < items.length; k++) {
+        const item = items[k], bmp = bitmaps[k], entry = layers.get(item.clipId);
+        const tr = item.transform || {};
+        stageCtx.save();
+        stageCtx.globalAlpha = item.opacity ?? 1;
+        stageCtx.translate(w / 2 + (tr.x || 0) * sx, h / 2 + (tr.y || 0) * sy);
+        if (tr.rotation) stageCtx.rotate(tr.rotation * Math.PI / 180);
+        const sc = tr.scale ?? 1;
+        stageCtx.scale(sc, sc);
+        const fit = Math.min(lw / entry.graphic.width, lh / entry.graphic.height);
+        const dw = entry.graphic.width * fit * sx;
+        const dh = entry.graphic.height * fit * sy;
+        stageCtx.drawImage(bmp, -dw / 2, -dh / 2, dw, dh);
+        stageCtx.restore();
+        bmp.close();
+      }
+      tokenEl.style.backgroundColor = `rgb(${token & 255},${(token >> 8) & 255},${(token >> 16) & 255})`;
+      document.body.getBoundingClientRect();
+      return 'canvas';
+    }
+    for (const b of bitmaps) b?.close();
+  }
+
+  const calls = [];
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx], entry = layers.get(item.clipId);
+    if (!entry) continue;
+    const tr = item.transform || {};
+    entry.layer.style.display = 'block';
+    entry.layer.style.zIndex = String(item.track * 10000 + idx);
+    entry.layer.style.opacity = String(item.opacity ?? 1);
+    entry.layer.style.transform = `translate(${tr.x || 0}px,${tr.y || 0}px) rotate(${tr.rotation || 0}deg) scale(${tr.scale ?? 1})`;
+    calls.push(callGraphic(entry, item, false));
+  }
+  await Promise.all(calls);
+  await new Promise(requestAnimationFrame);
+  await new Promise(requestAnimationFrame);
+  tokenEl.style.backgroundColor = `rgb(${token & 255},${(token >> 8) & 255},${(token >> 16) & 255})`;
+  document.body.getBoundingClientRect();
+  return 'dom';
 };
 
 // DOM graphic path: position visible layers on transparent stage and fence with token.

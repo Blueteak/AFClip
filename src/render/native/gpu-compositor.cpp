@@ -145,7 +145,8 @@ float4 PSMain(VSOut inp) : SV_TARGET {
 }
 
 float4 PSOverlay(VSOut inp) : SV_TARGET {
-  float4 c = texOv.Sample(samp, inp.uv);
+  float2 uv = float2(inp.uv.x, inp.uv.y * scaleVal);
+  float4 c = texOv.Sample(samp, uv);
   // fitFill > 0.5 signals premultiplied alpha; otherwise straight alpha.
   if (fitFill > 0.5) {
     return float4(c.rgb * opacity, c.a * opacity);
@@ -446,6 +447,10 @@ struct GpuCompositorDaemon {
   ComPtr<ID3D11Texture2D> nv12Ring[kRingSize];
   ComPtr<ID3D11VideoProcessorOutputView> vpOut[kRingSize];
 
+  // Device1 for OpenSharedResource1 (zero-copy shared D3D11 texture from Electron)
+  ComPtr<ID3D11Device1> device1;
+  ComPtr<ID3D11Texture2D> tokenPixel;
+
   // NVENC API
   HMODULE nvLibrary = nullptr;
   NV_ENCODE_API_FUNCTION_LIST nvApi = { NV_ENCODE_API_FUNCTION_LIST_VER };
@@ -485,6 +490,7 @@ struct GpuCompositorDaemon {
     mt->SetMultithreadProtected(TRUE);
 
     checkHr(device.As(&videoDevice), "ID3D11VideoDevice");
+    checkHr(device.As(&device1), "ID3D11Device1");
     checkHr(context.As(&videoContext), "ID3D11VideoContext");
     checkHr(MFCreateDXGIDeviceManager(&resetToken, &dxgiManager), "MFCreateDXGIDeviceManager");
     checkHr(dxgiManager->ResetDevice(device.Get(), resetToken), "ResetDevice");
@@ -792,6 +798,7 @@ struct GpuCompositorDaemon {
             checkHr(context->Map(cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedCb), "Map CB (overlay)");
             auto* c = static_cast<LayerCB*>(mappedCb.pData);
             c->fitFill = ov.premultiplied ? 1.0f : 0.0f;
+            c->scaleVal = 1.0f;
             c->opacity = layer.opacity;
             context->Unmap(cb.Get(), 0);
 
@@ -883,6 +890,278 @@ struct GpuCompositorDaemon {
       throw;
     }
   }
+
+  // ---- Zero-copy streaming shared-texture overlay session ----
+  struct StreamState {
+    HANDLE parent = nullptr;
+    RenderPlan plan;
+    std::ofstream output;
+    void* session = nullptr;
+    NV_ENC_REGISTERED_PTR registered[kRingSize] = {};
+    NV_ENC_OUTPUT_PTR bitstreams[kRingSize] = {};
+    NV_ENC_INPUT_PTR mapped[kRingSize] = {};
+    bool inFlight[kRingSize] = {};
+    std::unordered_map<int, std::unique_ptr<VideoSource>> decoders;
+    unsigned frame = 0;
+    Clock::time_point started;
+  };
+  std::unique_ptr<StreamState> stream;
+
+  void closeStream() {
+    if (!stream) return;
+    if (stream->session) {
+      for (unsigned i = 0; i < kRingSize; ++i) {
+        if (stream->mapped[i]) nvApi.nvEncUnmapInputResource(stream->session, stream->mapped[i]);
+        if (stream->bitstreams[i]) nvApi.nvEncDestroyBitstreamBuffer(stream->session, stream->bitstreams[i]);
+        if (stream->registered[i]) nvApi.nvEncUnregisterResource(stream->session, stream->registered[i]);
+      }
+      nvApi.nvEncDestroyEncoder(stream->session);
+      stream->session = nullptr;
+    }
+    if (stream->parent) { CloseHandle(stream->parent); stream->parent = nullptr; }
+    stream.reset();
+  }
+
+  unsigned readTokenPixel(ID3D11Texture2D* tex, unsigned w, unsigned h, unsigned pad, DXGI_FORMAT fmt) {
+    D3D11_TEXTURE2D_DESC d = {};
+    if (tokenPixel) tokenPixel->GetDesc(&d);
+    if (!tokenPixel || d.Format != fmt) {
+      tokenPixel.Reset();
+      d = {}; d.Width = d.Height = d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
+      d.Format = fmt; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      checkHr(device->CreateTexture2D(&d, nullptr, &tokenPixel), "Create token pixel");
+    }
+    D3D11_BOX box = { w - 4, h + pad - 4, 0, w - 3, h + pad - 3, 1 };
+    context->CopySubresourceRegion(tokenPixel.Get(), 0, 0, 0, 0, tex, 0, &box);
+    D3D11_MAPPED_SUBRESOURCE m;
+    checkHr(context->Map(tokenPixel.Get(), 0, D3D11_MAP_READ, 0, &m), "Map token pixel");
+    auto p = static_cast<unsigned char*>(m.pData);
+    unsigned val = (fmt == DXGI_FORMAT_B8G8R8A8_UNORM) ? (p[2] | (p[1] << 8) | (p[0] << 16)) : (p[0] | (p[1] << 8) | (p[2] << 16));
+    context->Unmap(tokenPixel.Get(), 0);
+    return val;
+  }
+
+  void drainStreamSlot(unsigned slot) {
+    if (!stream || !stream->inFlight[slot]) return;
+    NV_ENC_LOCK_BITSTREAM lock = { NV_ENC_LOCK_BITSTREAM_VER };
+    lock.outputBitstream = stream->bitstreams[slot];
+    checkNv(nvApi.nvEncLockBitstream(stream->session, &lock), "Stream lock bitstream");
+    stream->output.write(static_cast<const char*>(lock.bitstreamBufferPtr), lock.bitstreamSizeInBytes);
+    checkNv(nvApi.nvEncUnlockBitstream(stream->session, stream->bitstreams[slot]), "Stream unlock bitstream");
+    checkNv(nvApi.nvEncUnmapInputResource(stream->session, stream->mapped[slot]), "Stream unmap input");
+    stream->mapped[slot] = nullptr;
+    stream->inFlight[slot] = false;
+    if (!stream->output) throw std::runtime_error("Write H.264 failed");
+  }
+
+  void renderStreamFrame(ID3D11ShaderResourceView* sharedOvSrv, float ovUvScaleY) {
+    auto& st = *stream;
+    const unsigned f = st.frame;
+    if (f >= st.plan.frames.size()) throw std::runtime_error("Stream frame out of range");
+    const unsigned slot = f % kRingSize;
+    if (st.inFlight[slot]) drainStreamSlot(slot);
+
+    D3D11_VIEWPORT vpRect = { 0.0f, 0.0f, static_cast<float>(st.plan.outW), static_cast<float>(st.plan.outH), 0.0f, 1.0f };
+    context->RSSetViewports(1, &vpRect);
+    context->RSSetState(rasterizer.Get());
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->IASetInputLayout(nullptr);
+    context->VSSetShader(vs.Get(), nullptr, 0);
+    ID3D11SamplerState* samps[1] = { sampler.Get() };
+    context->PSSetSamplers(0, 1, samps);
+    ID3D11Buffer* cbs[1] = { cb.Get() };
+    context->PSSetConstantBuffers(0, 1, cbs);
+
+    const float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    const float blendFactor[4] = { 0, 0, 0, 0 };
+    const double degToRad = 3.14159265358979323846 / 180.0;
+
+    ID3D11RenderTargetView* rtvs[1] = { rtv.Get() };
+    context->OMSetRenderTargets(1, rtvs, nullptr);
+    context->ClearRenderTargetView(rtv.Get(), clearColor);
+
+    for (const auto& layer : st.plan.frames[f].layers) {
+      if (layer.isOverlay) continue;
+      auto it = st.decoders.find(layer.sourceId);
+      VideoSource* dec = nullptr;
+      if (it != st.decoders.end()) {
+        dec = it->second.get();
+      } else {
+        auto sit = st.plan.sources.find(layer.sourceId);
+        if (sit == st.plan.sources.end()) throw std::runtime_error("Unknown sourceId");
+        auto d = std::make_unique<VideoSource>();
+        d->open(sit->second, device.Get(), dxgiManager.Get(), context.Get());
+        dec = d.get();
+        st.decoders[layer.sourceId] = std::move(d);
+      }
+      dec->decodeTo(layer.targetPts, device.Get(), context.Get());
+
+      D3D11_MAPPED_SUBRESOURCE mappedCb;
+      checkHr(context->Map(cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedCb), "Map CB");
+      auto* c = static_cast<LayerCB*>(mappedCb.pData);
+      double rad = static_cast<double>(layer.rotDeg) * degToRad;
+      c->logicalW = static_cast<float>(st.plan.logicalW);
+      c->logicalH = static_cast<float>(st.plan.logicalH);
+      c->srcW = static_cast<float>(dec->srcW);
+      c->srcH = static_cast<float>(dec->srcH);
+      c->texW = static_cast<float>(dec->texW);
+      c->texH = static_cast<float>(dec->texH);
+      c->tx = layer.x; c->ty = layer.y;
+      c->scaleVal = layer.scale;
+      c->cosRot = static_cast<float>(std::cos(rad));
+      c->sinRot = static_cast<float>(std::sin(rad));
+      c->fitFill = layer.fitFill ? 1.0f : 0.0f;
+      c->zoomVal = layer.zoom; c->cropX = layer.cropX; c->cropY = layer.cropY; c->opacity = layer.opacity;
+      context->Unmap(cb.Get(), 0);
+
+      context->PSSetShader(ps.Get(), nullptr, 0);
+      context->OMSetBlendState(layer.additive ? blendAdd.Get() : blendAlpha.Get(), blendFactor, 0xffffffff);
+      ID3D11ShaderResourceView* srvs[2] = { dec->srvY.Get(), dec->srvUV.Get() };
+      context->PSSetShaderResources(0, 2, srvs);
+      context->Draw(3, 0);
+    }
+
+    if (sharedOvSrv) {
+      D3D11_MAPPED_SUBRESOURCE mappedCb;
+      checkHr(context->Map(cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedCb), "Map CB (shared overlay)");
+      auto* c = static_cast<LayerCB*>(mappedCb.pData);
+      c->fitFill = 1.0f; // Electron shared textures are premultiplied BGRA
+      c->scaleVal = ovUvScaleY;
+      c->opacity = 1.0f;
+      context->Unmap(cb.Get(), 0);
+
+      context->PSSetShader(psOverlay.Get(), nullptr, 0);
+      context->OMSetBlendState(blendPremul.Get(), blendFactor, 0xffffffff);
+      ID3D11ShaderResourceView* ovSrv[1] = { sharedOvSrv };
+      context->PSSetShaderResources(2, 1, ovSrv);
+      context->Draw(3, 0);
+    }
+
+    ID3D11ShaderResourceView* nullSrvs[3] = { nullptr, nullptr, nullptr };
+    context->PSSetShaderResources(0, 3, nullSrvs);
+    ID3D11RenderTargetView* nullRtv[1] = { nullptr };
+    context->OMSetRenderTargets(1, nullRtv, nullptr);
+
+    D3D11_VIDEO_PROCESSOR_STREAM vpStream = {};
+    vpStream.Enable = TRUE;
+    vpStream.pInputSurface = vpInput.Get();
+    checkHr(videoContext->VideoProcessorBlt(vp.Get(), vpOut[slot].Get(), f, 1, &vpStream), "Stream VP blt");
+
+    NV_ENC_MAP_INPUT_RESOURCE map = { NV_ENC_MAP_INPUT_RESOURCE_VER };
+    map.registeredResource = st.registered[slot];
+    checkNv(nvApi.nvEncMapInputResource(st.session, &map), "Stream map NVENC");
+    st.mapped[slot] = map.mappedResource;
+
+    NV_ENC_PIC_PARAMS pic = { NV_ENC_PIC_PARAMS_VER };
+    pic.inputWidth = st.plan.outW; pic.inputHeight = st.plan.outH;
+    pic.inputBuffer = st.mapped[slot]; pic.bufferFmt = map.mappedBufferFmt;
+    pic.outputBitstream = st.bitstreams[slot];
+    pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+    pic.inputTimeStamp = f; pic.inputDuration = 1;
+    checkNv(nvApi.nvEncEncodePicture(st.session, &pic), "Stream nvEncEncodePicture");
+    st.inFlight[slot] = true;
+    st.frame++;
+  }
+
+  void streamBegin(DWORD parentPid, const std::string& planPath) {
+    closeStream();
+    auto st = std::make_unique<StreamState>();
+    st->started = Clock::now();
+    st->plan = loadPlan(planPath);
+    if (!st->plan.outW || !st->plan.outH || st->plan.outW % 2 || st->plan.outH % 2 || st->plan.outW > 4096 || st->plan.outH > 4096) {
+      throw std::runtime_error("Unsupported output dimensions");
+    }
+    st->parent = OpenProcess(PROCESS_DUP_HANDLE, FALSE, parentPid);
+    if (!st->parent) throw std::runtime_error("Cannot open parent Electron process");
+    ensureTargets(st->plan.outW, st->plan.outH, st->plan.fpsNum, st->plan.fpsDen);
+    st->output.open(utf8ToWide(st->plan.output), std::ios::binary);
+    if (!st->output) throw std::runtime_error("Cannot open stream H.264 output");
+
+    NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open = { NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER };
+    open.device = device.Get(); open.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX; open.apiVersion = NVENCAPI_VERSION;
+    checkNv(nvApi.nvEncOpenEncodeSessionEx(&open, &st->session), "Stream open NVENC");
+    GUID presetGuid = (st->plan.preset == "p1") ? NV_ENC_PRESET_P1_GUID : NV_ENC_PRESET_P4_GUID;
+    NV_ENC_PRESET_CONFIG presetCfg = { NV_ENC_PRESET_CONFIG_VER }; presetCfg.presetCfg.version = NV_ENC_CONFIG_VER;
+    checkNv(nvApi.nvEncGetEncodePresetConfigEx(st->session, NV_ENC_CODEC_H264_GUID, presetGuid, NV_ENC_TUNING_INFO_HIGH_QUALITY, &presetCfg), "Stream preset");
+    auto& cfg = presetCfg.presetCfg;
+    cfg.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID; cfg.gopLength = 60; cfg.frameIntervalP = 1;
+    cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
+    cfg.rcParams.constQP.qpInterP = cfg.rcParams.constQP.qpInterB = cfg.rcParams.constQP.qpIntra = st->plan.qp;
+    cfg.rcParams.enableLookahead = 0;
+    cfg.encodeCodecConfig.h264Config.idrPeriod = 60;
+    cfg.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
+    auto& vui = cfg.encodeCodecConfig.h264Config.h264VUIParameters;
+    vui.videoSignalTypePresentFlag = 1; vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED; vui.videoFullRangeFlag = 0;
+    vui.colourDescriptionPresentFlag = 1; vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+    vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709; vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+
+    NV_ENC_INITIALIZE_PARAMS init = { NV_ENC_INITIALIZE_PARAMS_VER };
+    init.encodeGUID = NV_ENC_CODEC_H264_GUID; init.presetGUID = presetGuid;
+    init.encodeWidth = init.darWidth = st->plan.outW; init.encodeHeight = init.darHeight = st->plan.outH;
+    init.frameRateNum = st->plan.fpsNum; init.frameRateDen = st->plan.fpsDen;
+    init.enablePTD = 1; init.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY; init.encodeConfig = &cfg;
+    checkNv(nvApi.nvEncInitializeEncoder(st->session, &init), "Stream init NVENC");
+
+    for (unsigned i = 0; i < kRingSize; ++i) {
+      NV_ENC_REGISTER_RESOURCE reg = { NV_ENC_REGISTER_RESOURCE_VER };
+      reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX; reg.resourceToRegister = nv12Ring[i].Get();
+      reg.width = st->plan.outW; reg.height = st->plan.outH; reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12; reg.bufferUsage = NV_ENC_INPUT_IMAGE;
+      checkNv(nvApi.nvEncRegisterResource(st->session, &reg), "Stream register NV12");
+      st->registered[i] = reg.registeredResource;
+      NV_ENC_CREATE_BITSTREAM_BUFFER bs = { NV_ENC_CREATE_BITSTREAM_BUFFER_VER };
+      checkNv(nvApi.nvEncCreateBitstreamBuffer(st->session, &bs), "Stream create bitstream");
+      st->bitstreams[i] = bs.bitstreamBuffer;
+    }
+    stream = std::move(st);
+    std::cout << "{\"ok\":true}" << std::endl;
+  }
+
+  void streamVideo(unsigned count) {
+    if (!stream) throw std::runtime_error("No active stream");
+    for (unsigned i = 0; i < count; ++i) renderStreamFrame(nullptr, 1.0f);
+    std::cout << "{\"ok\":true,\"frames\":" << count << "}" << std::endl;
+  }
+
+  void streamOverlay(uintptr_t rawHandle, unsigned wantedToken) {
+    if (!stream) throw std::runtime_error("No active stream");
+    HANDLE dup = nullptr;
+    if (!DuplicateHandle(stream->parent, reinterpret_cast<HANDLE>(rawHandle), GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+      throw std::runtime_error("DuplicateHandle failed for shared overlay");
+    }
+    ComPtr<ID3D11Texture2D> sharedTex;
+    HRESULT hr = device1->OpenSharedResource1(dup, IID_PPV_ARGS(&sharedTex));
+    CloseHandle(dup);
+    checkHr(hr, "OpenSharedResource1(overlay)");
+    D3D11_TEXTURE2D_DESC desc; sharedTex->GetDesc(&desc);
+    const unsigned pad = 8;
+    if (desc.Width != stream->plan.outW || desc.Height != stream->plan.outH + pad) {
+      throw std::runtime_error("Shared overlay geometry mismatch");
+    }
+    unsigned seen = readTokenPixel(sharedTex.Get(), stream->plan.outW, stream->plan.outH, pad, desc.Format);
+    if (seen != wantedToken) {
+      std::cout << "{\"ok\":true,\"accepted\":false,\"seen\":" << seen << "}" << std::endl;
+      return;
+    }
+    ComPtr<ID3D11ShaderResourceView> srv;
+    checkHr(device->CreateShaderResourceView(sharedTex.Get(), nullptr, &srv), "Create shared overlay SRV");
+    float uvScaleY = static_cast<float>(stream->plan.outH) / static_cast<float>(stream->plan.outH + pad);
+    renderStreamFrame(srv.Get(), uvScaleY);
+    std::cout << "{\"ok\":true,\"accepted\":true,\"frame\":" << (stream->frame - 1) << "}" << std::endl;
+  }
+
+  void streamEnd() {
+    if (!stream) throw std::runtime_error("No active stream");
+    const unsigned total = stream->frame;
+    unsigned startDrain = total >= kRingSize ? (total - kRingSize) : 0;
+    for (unsigned f = startDrain; f < total; ++f) drainStreamSlot(f % kRingSize);
+    NV_ENC_PIC_PARAMS eos = { NV_ENC_PIC_PARAMS_VER };
+    eos.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
+    checkNv(nvApi.nvEncEncodePicture(stream->session, &eos), "Stream EOS");
+    stream->output.close();
+    double elapsed = msSince(stream->started);
+    closeStream();
+    std::cout << "{\"ok\":true,\"frames\":" << total << ",\"ms\":" << elapsed << "}" << std::endl;
+  }
 };
 
 int main() {
@@ -901,6 +1180,7 @@ int main() {
         if (op == "ping") {
           std::cout << "{\"ok\":true}" << std::endl;
         } else if (op == "quit") {
+          daemon.closeStream();
           std::cout << "{\"ok\":true}" << std::endl;
           break;
         } else if (op == "render") {
@@ -909,10 +1189,28 @@ int main() {
           if (!ss) throw std::runtime_error("Missing plan path");
           RenderPlan plan = loadPlan(planPath);
           daemon.renderPlan(plan);
+        } else if (op == "stream_begin") {
+          DWORD pid = 0; std::string planPath;
+          ss >> pid >> std::quoted(planPath);
+          if (!ss) throw std::runtime_error("Invalid stream_begin");
+          daemon.streamBegin(pid, planPath);
+        } else if (op == "stream_video") {
+          unsigned count = 0;
+          ss >> count;
+          if (!ss) throw std::runtime_error("Invalid stream_video");
+          daemon.streamVideo(count);
+        } else if (op == "stream_overlay") {
+          uintptr_t handle = 0; unsigned tok = 0;
+          ss >> std::hex >> handle >> std::dec >> tok;
+          if (!ss) throw std::runtime_error("Invalid stream_overlay");
+          daemon.streamOverlay(handle, tok);
+        } else if (op == "stream_end") {
+          daemon.streamEnd();
         } else {
           throw std::runtime_error("Unknown command: " + op);
         }
       } catch (const std::exception& e) {
+        daemon.closeStream();
         std::cout << "{\"ok\":false,\"error\":\"" << jsonEscape(e.what()) << "\"}" << std::endl;
       }
     }

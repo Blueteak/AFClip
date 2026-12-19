@@ -98,4 +98,9 @@ async function rasterGraphics(payload) {
   return httpRequest(ep.port, ep.token, 'POST', '/raster', payload);
 }
 
-module.exports = { ensureGraphicDaemon, rasterGraphics };
+async function streamGraphicChunk(payload) {
+  const ep = await ensureGraphicDaemon();
+  return httpRequest(ep.port, ep.token, 'POST', '/stream-chunk', payload);
+}
+
+module.exports = { ensureGraphicDaemon, rasterGraphics, streamGraphicChunk };

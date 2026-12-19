@@ -8,6 +8,8 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { spawn } = require('node:child_process');
+const { createInterface } = require('node:readline');
 const { performance } = require('node:perf_hooks');
 
 const endpointFile = process.argv[2];
@@ -30,6 +32,171 @@ let activeJobs = 0;
 let jobQueue = Promise.resolve();
 let tokenCounter = 1;
 const windowPool = [];
+const sharedPool = [];
+const SHARED_POOL_SIZE = 3;
+const sharedWaiters = [];
+
+function spawnGpuChild(exePath) {
+  const child = spawn(exePath, [], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  const rl = createInterface({ input: child.stdout });
+  let stderr = '';
+  child.stderr.on('data', d => { stderr = (stderr + d.toString()).slice(-4096); });
+  const gpu = { child, exePath, dead: false, pending: null };
+  rl.on('line', line => {
+    let msg;
+    try { msg = JSON.parse(line); } catch {
+      if (gpu.pending) { const p = gpu.pending; gpu.pending = null; p.reject(new Error(`Malformed GPU reply: ${line}`)); }
+      return;
+    }
+    if (gpu.pending) { const p = gpu.pending; gpu.pending = null; p.resolve(msg); }
+  });
+  const onDeath = reason => {
+    gpu.dead = true;
+    if (gpu.pending) { const p = gpu.pending; gpu.pending = null; p.reject(new Error(`GPU child exited (${reason}): ${stderr}`)); }
+  };
+  child.on('error', e => onDeath(e.message));
+  child.on('exit', c => onDeath(`code ${c}`));
+  gpu.cmd = line => new Promise((resolve, reject) => {
+    if (gpu.dead) { reject(new Error('GPU child is dead')); return; }
+    gpu.pending = { resolve, reject };
+    child.stdin.write(line + '\n');
+  });
+  gpu.ready = new Promise((resolve, reject) => {
+    gpu.pending = { resolve: m => m.ready ? resolve(gpu) : reject(new Error('Unexpected GPU boot reply')), reject };
+  });
+  return gpu;
+}
+
+async function acquireSharedSlot(exePath, width, height) {
+  const captureHeight = height + 8;
+  let slot = sharedPool.find(s => !s.busy);
+  if (!slot && sharedPool.length < SHARED_POOL_SIZE) {
+    slot = { id: sharedPool.length, busy: true, win: null, gpu: null, width: 0, captureHeight: 0, pending: null, busyTex: false, queuedTex: null };
+    sharedPool.push(slot);
+  }
+  if (!slot) {
+    slot = await new Promise(resolve => sharedWaiters.push(resolve));
+  }
+  slot.busy = true;
+  if (!slot.gpu || slot.gpu.dead || slot.gpu.exePath !== exePath) {
+    if (slot.gpu && !slot.gpu.dead) { try { slot.gpu.child.stdin.write('quit\n'); slot.gpu.child.kill(); } catch {} }
+    slot.gpu = spawnGpuChild(exePath);
+    await slot.gpu.ready;
+  }
+  if (!slot.win || slot.win.isDestroyed()) {
+    const win = new BrowserWindow({
+      width, height: captureHeight, useContentSize: true, show: false,
+      transparent: true, backgroundColor: '#00000000',
+      webPreferences: {
+        offscreen: { useSharedTexture: true },
+        backgroundThrottling: false,
+        sandbox: false,
+        nodeIntegration: false,
+        contextIsolation: true,
+        preload: path.join(__dirname, 'graphic-overlay-preload.cjs')
+      }
+    });
+    win.webContents.setFrameRate(240);
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('will-navigate', e => e.preventDefault());
+    win.webContents.on('will-frame-navigate', (e, details) => {
+      if (details?.url && !details.url.startsWith('afclip-graphic:')) e.preventDefault();
+    });
+    slot.win = win;
+    slot.width = width;
+    slot.captureHeight = captureHeight;
+    const consume = async texture => {
+      if (!slot.pending) { texture.release(); return; }
+      if (slot.busyTex) { slot.queuedTex?.release(); slot.queuedTex = texture; return; }
+      slot.busyTex = true;
+      const req = slot.pending;
+      try {
+        const handle = texture.textureInfo?.handle?.ntHandle;
+        if (!handle || handle.length !== 8) throw new Error('Shared texture NT handle unavailable');
+        const ack = await slot.gpu.cmd(`stream_overlay ${handle.readBigUInt64LE().toString(16)} ${req.token}`);
+        if (!ack.ok) throw new Error(ack.error || 'stream_overlay failed');
+        if (ack.accepted) { slot.pending = null; req.resolve(ack); }
+      } catch (e) {
+        if (slot.pending === req) slot.pending = null;
+        req.reject(e);
+      } finally {
+        texture.release();
+        slot.busyTex = false;
+        if (slot.queuedTex) { const next = slot.queuedTex; slot.queuedTex = null; consume(next); }
+      }
+    };
+    win.webContents.on('paint', e => { if (e.texture) consume(e.texture); });
+    await win.loadFile(path.join(__dirname, 'graphic-overlay.html'));
+  } else if (slot.width !== width || slot.captureHeight !== captureHeight) {
+    slot.width = width;
+    slot.captureHeight = captureHeight;
+    slot.win.setContentSize(width, captureHeight);
+  }
+  return slot;
+}
+
+function releaseSharedSlot(slot) {
+  slot.queuedTex?.release();
+  slot.queuedTex = null;
+  slot.pending = null;
+  if (sharedWaiters.length) {
+    const next = sharedWaiters.shift();
+    next(slot);
+  } else {
+    slot.busy = false;
+  }
+}
+
+async function handleStreamChunk(reqBody) {
+  const t0 = performance.now();
+  const { exePath, planPath, width, height, logicalWidth, logicalHeight, graphics, clips, graphicFrames, totalFrames } = reqBody;
+  Object.assign(dynamicGraphics.graphics, graphics);
+  const slot = await acquireSharedSlot(exePath, width, height);
+  try {
+    const beginAck = await slot.gpu.cmd(`stream_begin ${process.pid} ${JSON.stringify(planPath.replaceAll('\\', '/'))}`);
+    if (!beginAck.ok) throw new Error(beginAck.error || 'stream_begin failed');
+
+    await slot.win.webContents.executeJavaScript(`window.initJob(${JSON.stringify({
+      width, height, logicalWidth, logicalHeight, graphics, clips
+    })})`);
+
+    const graphicMap = new Map(graphicFrames.map(g => [g.localFrame, g.items]));
+    let f = 0;
+    while (f < totalFrames) {
+      if (!graphicMap.has(f)) {
+        const runStart = f;
+        while (f < totalFrames && !graphicMap.has(f)) f++;
+        const ack = await slot.gpu.cmd(`stream_video ${f - runStart}`);
+        if (!ack.ok) throw new Error(ack.error || 'stream_video failed');
+        continue;
+      }
+      const items = graphicMap.get(f);
+      const wanted = ++tokenCounter;
+      let timer;
+      const painted = new Promise((resolve, reject) => {
+        timer = setTimeout(() => {
+          if (slot.pending?.token === wanted) slot.pending = null;
+          reject(new Error(`Shared graphic frame ${f} timed out`));
+        }, 15000);
+        slot.pending = { token: wanted, resolve, reject };
+      });
+      painted.catch(() => {});
+      try {
+        await slot.win.webContents.executeJavaScript(`window.renderSharedFrame(${JSON.stringify(items)},${wanted})`);
+        await painted;
+      } finally {
+        clearTimeout(timer);
+      }
+      f++;
+    }
+
+    const endAck = await slot.gpu.cmd('stream_end');
+    if (!endAck.ok) throw new Error(endAck.error || 'stream_end failed');
+    return { ok: true, frames: endAck.frames, ms: performance.now() - t0 };
+  } finally {
+    releaseSharedSlot(slot);
+  }
+}
 
 async function getWindow(slot, width, height) {
   const captureHeight = height + 8;
@@ -207,6 +374,10 @@ function shutdown() {
   for (const entry of windowPool) {
     if (entry && !entry.win.isDestroyed()) entry.win.destroy();
   }
+  for (const slot of sharedPool) {
+    if (slot.win && !slot.win.isDestroyed()) slot.win.destroy();
+    if (slot.gpu && !slot.gpu.dead) { try { slot.gpu.child.stdin.write('quit\n'); slot.gpu.child.kill(); } catch {} }
+  }
   if (server) server.close();
   app.exit(0);
 }
@@ -230,6 +401,23 @@ app.whenReady().then(() => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
       shutdown();
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/stream-chunk') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      activeJobs++;
+      try {
+        const result = await handleStreamChunk(JSON.parse(body));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      } catch (e) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: e.message }));
+      } finally {
+        activeJobs--;
+        lastActivity = Date.now();
+      }
       return;
     }
     if (req.method === 'POST' && req.url === '/raster') {
