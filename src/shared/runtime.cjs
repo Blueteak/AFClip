@@ -13,6 +13,7 @@ const dataRoot = process.env.AFCLIP_DATA_HOME || path.join(process.env.LOCALAPPD
 const roles = {
   editor: 'src/gui/main.cjs', library: 'src/library/main.cjs',
   render: 'src/render/worker.cjs', preview: 'src/render/preview-worker.cjs',
+  'graphic-daemon': 'src/render/graphic-daemon-app.cjs',
   credentials: 'src/engine/elevenlabs-worker.cjs',
 };
 function initialize() {

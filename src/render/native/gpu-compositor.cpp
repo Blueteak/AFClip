@@ -101,6 +101,7 @@ cbuffer LayerCB : register(b0) {
 
 Texture2D<float>  texY  : register(t0);
 Texture2D<float2> texUV : register(t1);
+Texture2D<float4> texOv : register(t2);
 SamplerState      samp  : register(s0);
 
 float4 PSMain(VSOut inp) : SV_TARGET {
@@ -142,6 +143,15 @@ float4 PSMain(VSOut inp) : SV_TARGET {
   rgb.b = saturate(Y + 1.8556 * U);
   return float4(rgb, opacity);
 }
+
+float4 PSOverlay(VSOut inp) : SV_TARGET {
+  float4 c = texOv.Sample(samp, inp.uv);
+  // fitFill > 0.5 signals premultiplied alpha; otherwise straight alpha.
+  if (fitFill > 0.5) {
+    return float4(c.rgb * opacity, c.a * opacity);
+  }
+  return float4(c.rgb, c.a * opacity);
+}
 )HLSL";
 
 struct alignas(16) LayerCB {
@@ -160,7 +170,16 @@ struct SourceSpec {
   std::string file;
 };
 
+struct OverlaySpec {
+  int id = 0;
+  unsigned width = 0, height = 0;
+  uint64_t offset = 0;
+  int isBgra = 0;
+  int premultiplied = 0;
+};
+
 struct LayerSpec {
+  bool isOverlay = false;
   int sourceId = 0;
   double targetPts = 0.0;
   float x = 0, y = 0, scale = 1, rotDeg = 0;
@@ -178,7 +197,9 @@ struct RenderPlan {
   unsigned fpsNum = 30, fpsDen = 1, qp = 16;
   std::string preset = "p4";
   std::string output;
+  std::string overlayPack;
   std::unordered_map<int, SourceSpec> sources;
+  std::unordered_map<int, OverlaySpec> overlays;
   std::vector<FrameSpec> frames;
 };
 
@@ -201,6 +222,14 @@ static RenderPlan loadPlan(const std::string& filePath) {
       ss >> s.id >> s.width >> s.height >> s.startTime >> std::quoted(s.file);
       if (!ss) throw std::runtime_error("Malformed SOURCE in render plan");
       plan.sources[s.id] = std::move(s);
+    } else if (op == "OVERLAY_PACK") {
+      ss >> std::quoted(plan.overlayPack);
+      if (!ss) throw std::runtime_error("Malformed OVERLAY_PACK in render plan");
+    } else if (op == "OVERLAY") {
+      OverlaySpec o;
+      ss >> o.id >> o.width >> o.height >> o.offset >> o.isBgra >> o.premultiplied;
+      if (!ss) throw std::runtime_error("Malformed OVERLAY in render plan");
+      plan.overlays[o.id] = o;
     } else if (op == "FRAME") {
       size_t count = 0;
       ss >> count;
@@ -210,9 +239,17 @@ static RenderPlan loadPlan(const std::string& filePath) {
     } else if (op == "LAYER") {
       if (plan.frames.empty()) throw std::runtime_error("LAYER before FRAME");
       LayerSpec l;
+      l.isOverlay = false;
       ss >> l.sourceId >> l.targetPts >> l.x >> l.y >> l.scale >> l.rotDeg
          >> l.fitFill >> l.zoom >> l.cropX >> l.cropY >> l.opacity >> l.additive;
       if (!ss) throw std::runtime_error("Malformed LAYER in render plan");
+      plan.frames.back().layers.push_back(l);
+    } else if (op == "OVERLAY_LAYER") {
+      if (plan.frames.empty()) throw std::runtime_error("OVERLAY_LAYER before FRAME");
+      LayerSpec l;
+      l.isOverlay = true;
+      ss >> l.sourceId >> l.opacity;
+      if (!ss) throw std::runtime_error("Malformed OVERLAY_LAYER in render plan");
       plan.frames.back().layers.push_back(l);
     } else if (op == "END") {
       break;
@@ -388,11 +425,16 @@ struct GpuCompositorDaemon {
 
   // Compiled HLSL pipeline (created once at daemon boot)
   ComPtr<ID3D11VertexShader> vs;
-  ComPtr<ID3D11PixelShader> ps;
+  ComPtr<ID3D11PixelShader> ps, psOverlay;
   ComPtr<ID3D11Buffer> cb;
   ComPtr<ID3D11SamplerState> sampler;
-  ComPtr<ID3D11BlendState> blendAlpha, blendAdd;
+  ComPtr<ID3D11BlendState> blendAlpha, blendAdd, blendPremul;
   ComPtr<ID3D11RasterizerState> rasterizer;
+
+  // Reusable overlay upload textures (one BGRA, one RGBA)
+  unsigned ovTexW = 0, ovTexH = 0;
+  ComPtr<ID3D11Texture2D> ovTexBgra, ovTexRgba;
+  ComPtr<ID3D11ShaderResourceView> ovSrvBgra, ovSrvRgba;
 
   // Resolution-dependent render target & NV12 ring buffer (cached across warm jobs of same size)
   unsigned cachedW = 0, cachedH = 0;
@@ -448,14 +490,17 @@ struct GpuCompositorDaemon {
     checkHr(dxgiManager->ResetDevice(device.Get(), resetToken), "ResetDevice");
 
     // Compile HLSL shaders once.
-    ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
+    ComPtr<ID3DBlob> vsBlob, psBlob, psOvBlob, errBlob;
     HRESULT hrVs = D3DCompile(kShaderSource, strlen(kShaderSource), "compositor.hlsl", nullptr, nullptr, "VSMain", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vsBlob, &errBlob);
     if (FAILED(hrVs)) throw std::runtime_error(std::string("VS compile: ") + (errBlob ? (const char*)errBlob->GetBufferPointer() : ""));
     HRESULT hrPs = D3DCompile(kShaderSource, strlen(kShaderSource), "compositor.hlsl", nullptr, nullptr, "PSMain", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psBlob, &errBlob);
     if (FAILED(hrPs)) throw std::runtime_error(std::string("PS compile: ") + (errBlob ? (const char*)errBlob->GetBufferPointer() : ""));
+    HRESULT hrOv = D3DCompile(kShaderSource, strlen(kShaderSource), "compositor.hlsl", nullptr, nullptr, "PSOverlay", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psOvBlob, &errBlob);
+    if (FAILED(hrOv)) throw std::runtime_error(std::string("PSOverlay compile: ") + (errBlob ? (const char*)errBlob->GetBufferPointer() : ""));
 
     checkHr(device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs), "CreateVertexShader");
     checkHr(device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps), "CreatePixelShader");
+    checkHr(device->CreatePixelShader(psOvBlob->GetBufferPointer(), psOvBlob->GetBufferSize(), nullptr, &psOverlay), "CreatePixelShader(overlay)");
 
     D3D11_BUFFER_DESC cbDesc = {};
     cbDesc.ByteWidth = sizeof(LayerCB);
@@ -487,6 +532,13 @@ struct GpuCompositorDaemon {
     bAdd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
     checkHr(device->CreateBlendState(&bAdd, &blendAdd), "Create additive blend");
 
+    D3D11_BLEND_DESC bPremul = bAlpha;
+    bPremul.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+    bPremul.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bPremul.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bPremul.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    checkHr(device->CreateBlendState(&bPremul, &blendPremul), "Create premultiplied blend");
+
     D3D11_RASTERIZER_DESC rDesc = {};
     rDesc.FillMode = D3D11_FILL_SOLID;
     rDesc.CullMode = D3D11_CULL_NONE;
@@ -503,6 +555,21 @@ struct GpuCompositorDaemon {
     if (nvLibrary) FreeLibrary(nvLibrary);
     MFShutdown();
     CoUninitialize();
+  }
+
+  void ensureOverlayTextures(unsigned w, unsigned h) {
+    if (ovTexW == w && ovTexH == h && ovTexBgra && ovTexRgba) return;
+    ovTexW = w; ovTexH = h;
+    ovTexBgra.Reset(); ovTexRgba.Reset(); ovSrvBgra.Reset(); ovSrvRgba.Reset();
+    D3D11_TEXTURE2D_DESC d = {};
+    d.Width = w; d.Height = h; d.MipLevels = 1; d.ArraySize = 1;
+    d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    checkHr(device->CreateTexture2D(&d, nullptr, &ovTexBgra), "Create BGRA overlay tex");
+    checkHr(device->CreateShaderResourceView(ovTexBgra.Get(), nullptr, &ovSrvBgra), "Create BGRA overlay SRV");
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    checkHr(device->CreateTexture2D(&d, nullptr, &ovTexRgba), "Create RGBA overlay tex");
+    checkHr(device->CreateShaderResourceView(ovTexRgba.Get(), nullptr, &ovSrvRgba), "Create RGBA overlay SRV");
   }
 
   void ensureTargets(unsigned w, unsigned h, unsigned fpsNum, unsigned fpsDen) {
@@ -688,6 +755,15 @@ struct GpuCompositorDaemon {
       const float blendFactor[4] = { 0, 0, 0, 0 };
       const double degToRad = 3.14159265358979323846 / 180.0;
 
+      // Optional packed overlay file for transparent HTML graphics.
+      std::ifstream ovStream;
+      if (!plan.overlayPack.empty()) {
+        ovStream.open(utf8ToWide(plan.overlayPack), std::ios::binary);
+        if (!ovStream) throw std::runtime_error("Cannot open overlay pack: " + plan.overlayPack);
+      }
+      std::vector<char> ovScratch;
+      int lastOvId = -1;
+
       const unsigned totalFrames = static_cast<unsigned>(plan.frames.size());
       for (unsigned f = 0; f < totalFrames; ++f) {
         const unsigned slot = f % kRingSize;
@@ -698,6 +774,35 @@ struct GpuCompositorDaemon {
         context->ClearRenderTargetView(rtv.Get(), clearColor);
 
         for (const auto& layer : plan.frames[f].layers) {
+          if (layer.isOverlay) {
+            auto oit = plan.overlays.find(layer.sourceId);
+            if (oit == plan.overlays.end()) throw std::runtime_error("Unknown overlay ID");
+            const auto& ov = oit->second;
+            ensureOverlayTextures(ov.width, ov.height);
+            if (lastOvId != ov.id) {
+              const size_t byteLen = static_cast<size_t>(ov.width) * ov.height * 4;
+              if (ovScratch.size() < byteLen) ovScratch.resize(byteLen);
+              ovStream.seekg(static_cast<std::streamoff>(ov.offset), std::ios::beg);
+              ovStream.read(ovScratch.data(), static_cast<std::streamsize>(byteLen));
+              if (!ovStream) throw std::runtime_error("Failed reading overlay bytes");
+              context->UpdateSubresource(ov.isBgra ? ovTexBgra.Get() : ovTexRgba.Get(), 0, nullptr, ovScratch.data(), ov.width * 4, 0);
+              lastOvId = ov.id;
+            }
+            D3D11_MAPPED_SUBRESOURCE mappedCb;
+            checkHr(context->Map(cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedCb), "Map CB (overlay)");
+            auto* c = static_cast<LayerCB*>(mappedCb.pData);
+            c->fitFill = ov.premultiplied ? 1.0f : 0.0f;
+            c->opacity = layer.opacity;
+            context->Unmap(cb.Get(), 0);
+
+            context->PSSetShader(psOverlay.Get(), nullptr, 0);
+            context->OMSetBlendState(ov.premultiplied ? blendPremul.Get() : blendAlpha.Get(), blendFactor, 0xffffffff);
+            ID3D11ShaderResourceView* ovSrv[1] = { ov.isBgra ? ovSrvBgra.Get() : ovSrvRgba.Get() };
+            context->PSSetShaderResources(2, 1, ovSrv);
+            context->Draw(3, 0);
+            continue;
+          }
+
           VideoSource* dec = getDecoder(layer.sourceId);
           dec->decodeTo(layer.targetPts, device.Get(), context.Get());
 
@@ -723,6 +828,7 @@ struct GpuCompositorDaemon {
           c->opacity = layer.opacity;
           context->Unmap(cb.Get(), 0);
 
+          context->PSSetShader(ps.Get(), nullptr, 0);
           context->OMSetBlendState(layer.additive ? blendAdd.Get() : blendAlpha.Get(), blendFactor, 0xffffffff);
           ID3D11ShaderResourceView* srvs[2] = { dec->srvY.Get(), dec->srvUV.Get() };
           context->PSSetShaderResources(0, 2, srvs);
@@ -730,8 +836,8 @@ struct GpuCompositorDaemon {
         }
 
         // Unbind SRVs and RTV before VideoProcessorBlt.
-        ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
-        context->PSSetShaderResources(0, 2, nullSrvs);
+        ID3D11ShaderResourceView* nullSrvs[3] = { nullptr, nullptr, nullptr };
+        context->PSSetShaderResources(0, 3, nullSrvs);
         ID3D11RenderTargetView* nullRtv[1] = { nullptr };
         context->OMSetRenderTargets(1, nullRtv, nullptr);
 

@@ -1,0 +1,184 @@
+<!doctype html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; frame-src afclip-graphic:;">
+<style>
+*{box-sizing:border-box}html,body{margin:0;background:transparent;overflow:hidden}#stage{position:relative;overflow:hidden;background:transparent}.layer{position:absolute;inset:0;transform-origin:center;display:none}.layer iframe{position:absolute;left:50%;top:50%;border:0;transform-origin:center}#token{position:absolute;right:0;width:8px;height:8px}
+</style></head><body><div id="stage"></div><div id="token"></div><script src="../shared/asset.cjs"></script><script>
+const stage = document.getElementById('stage');
+const tokenEl = document.getElementById('token');
+const layers = new Map();
+const pending = new Map();
+let requestId = 0;
+let setup = null;
+let outCanvas = null, outCtx = null;
+
+window.addEventListener('message', e => {
+  const d = e.data, p = pending.get(d?.requestId);
+  if (!p || e.source !== p.source) return;
+  if (d.type === 'afclip-ready' || d.type === 'afclip-asset-ready') {
+    pending.delete(d.requestId); clearTimeout(p.timer);
+    p.resolve(d.bitmap || null);
+  } else if (d.type === 'afclip-error' || d.type === 'afclip-asset-error') {
+    pending.delete(d.requestId); clearTimeout(p.timer);
+    p.reject(new Error(d.error || 'Graphic render failed'));
+  }
+});
+
+window.initJob = async (cfg) => {
+  setup = cfg;
+  stage.innerHTML = '';
+  layers.clear();
+  stage.style.width = cfg.logicalWidth + 'px';
+  stage.style.height = cfg.logicalHeight + 'px';
+  stage.style.transformOrigin = 'top left';
+  stage.style.transform = `scale(${cfg.width / cfg.logicalWidth},${cfg.height / cfg.logicalHeight})`;
+  tokenEl.style.top = cfg.height + 'px';
+  outCanvas = new OffscreenCanvas(cfg.width, cfg.height);
+  outCtx = outCanvas.getContext('2d', { willReadFrequently: true });
+
+  const loads = [];
+  for (const clip of cfg.clips) {
+    const graphic = cfg.graphics[clip.mediaId];
+    if (!graphic) throw new Error('Missing graphic ' + clip.mediaId);
+    const layer = document.createElement('div');
+    layer.className = 'layer';
+    const iframe = document.createElement('iframe');
+    iframe.sandbox = 'allow-scripts';
+    iframe.allow = '';
+    iframe.style.width = graphic.width + 'px';
+    iframe.style.height = graphic.height + 'px';
+    iframe.style.transform = `translate(-50%,-50%) scale(${Math.min(cfg.logicalWidth / graphic.width, cfg.logicalHeight / graphic.height)})`;
+    loads.push(new Promise((resolve, reject) => {
+      iframe.onload = resolve;
+      iframe.onerror = () => reject(new Error('Graphic could not load'));
+    }));
+    iframe.src = graphic.url;
+    layer.append(iframe);
+    stage.append(layer);
+    layers.set(clip.id, { layer, iframe, graphic });
+  }
+  await Promise.all(loads);
+  await document.fonts.ready;
+  return true;
+};
+
+function callGraphic(entry, item, requestBitmap) {
+  return new Promise((resolve, reject) => {
+    const id = ++requestId;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error('Graphic render timed out'));
+    }, 10000);
+    pending.set(id, { source: entry.iframe.contentWindow, resolve, reject, timer });
+    if (entry.graphic.asset) {
+      const schema = window.AFClipAssetSchema;
+      const curve = { x: item.paramTime ?? item.sourceTime, span: item.paramSpan };
+      const params = schema.parameters(entry.graphic.asset, item.params, curve);
+      const text = schema.textValues(entry.graphic.asset, item.params);
+      entry.iframe.contentWindow.postMessage({
+        type: 'afclip-asset-render',
+        requestId: id,
+        width: setup.logicalWidth,
+        height: setup.logicalHeight,
+        time: item.sourceTime,
+        progress: item.progress || 0,
+        duration: item.duration || 0,
+        params,
+        text,
+        seed: item.seed || 0,
+        inputs: [],
+        bitmap: requestBitmap
+      }, '*');
+    } else {
+      entry.iframe.contentWindow.postMessage({
+        type: 'afclip-render',
+        requestId: id,
+        time: item.sourceTime,
+        text: item.text
+      }, '*');
+    }
+  });
+}
+
+// Batch fast-path for canvas-returning assets: renders all frames in one JS turn
+// and writes deduplicated RGBA bytes directly through preload without IPC copies.
+// Returns null if any item is DOM-rendered so the caller falls back to OSR paint.
+window.renderCanvasBatch = async (frames, packPath, startOvId) => {
+  if (!frames.length) return { overlays: [], frameMap: {} };
+  for (const { layer } of layers.values()) layer.style.display = 'none';
+  if (!frames.every(f => f.items.every(i => layers.get(i.clipId)?.graphic.asset))) return null;
+
+  const w = setup.width, h = setup.height, lw = setup.logicalWidth, lh = setup.logicalHeight;
+  const sx = w / lw, sy = h / lh;
+  const overlays = [];
+  const frameMap = {};
+  let nextId = startOvId;
+  let opened = false;
+
+  try {
+    for (let idx = 0; idx < frames.length; idx++) {
+      const f = frames[idx];
+      const bitmaps = await Promise.all(f.items.map(i => callGraphic(layers.get(i.clipId), i, true)));
+      if (!bitmaps.every(Boolean)) {
+        for (const b of bitmaps) b?.close();
+        if (opened) window.afclipOverlayIO.close();
+        return null;
+      }
+      if (!opened) {
+        window.afclipOverlayIO.open(packPath);
+        opened = true;
+      }
+      outCtx.clearRect(0, 0, w, h);
+      for (let k = 0; k < f.items.length; k++) {
+        const item = f.items[k], bmp = bitmaps[k], entry = layers.get(item.clipId);
+        const tr = item.transform || {};
+        outCtx.save();
+        outCtx.globalAlpha = item.opacity ?? 1;
+        outCtx.translate(w / 2 + (tr.x || 0) * sx, h / 2 + (tr.y || 0) * sy);
+        if (tr.rotation) outCtx.rotate(tr.rotation * Math.PI / 180);
+        const sc = tr.scale ?? 1;
+        outCtx.scale(sc, sc);
+        const fit = Math.min(lw / entry.graphic.width, lh / entry.graphic.height);
+        const dw = entry.graphic.width * fit * sx;
+        const dh = entry.graphic.height * fit * sy;
+        outCtx.drawImage(bmp, -dw / 2, -dh / 2, dw, dh);
+        outCtx.restore();
+        bmp.close();
+      }
+      const img = outCtx.getImageData(0, 0, w, h);
+      const saved = window.afclipOverlayIO.writeRgba(img.data, nextId);
+      if (!saved.reused) {
+        overlays.push({ id: saved.id, width: w, height: h, offset: saved.offset, isBgra: 0, premultiplied: 0 });
+        nextId++;
+      }
+      frameMap[f.frame] = saved.id;
+    }
+    if (opened) window.afclipOverlayIO.close();
+    return { overlays, frameMap };
+  } catch (e) {
+    if (opened) window.afclipOverlayIO.close();
+    throw e;
+  }
+};
+
+// DOM graphic path: position visible layers on transparent stage and fence with token.
+window.renderDomFrame = async (items, token) => {
+  for (const { layer } of layers.values()) layer.style.display = 'none';
+  const calls = [];
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx], entry = layers.get(item.clipId);
+    if (!entry) continue;
+    const tr = item.transform || {};
+    entry.layer.style.display = 'block';
+    entry.layer.style.zIndex = String(item.track * 10000 + idx);
+    entry.layer.style.opacity = String(item.opacity ?? 1);
+    entry.layer.style.transform = `translate(${tr.x || 0}px,${tr.y || 0}px) rotate(${tr.rotation || 0}deg) scale(${tr.scale ?? 1})`;
+    calls.push(callGraphic(entry, item, false));
+  }
+  await Promise.all(calls);
+  await new Promise(requestAnimationFrame);
+  await new Promise(requestAnimationFrame);
+  tokenEl.style.backgroundColor = `rgb(${token & 255},${(token >> 8) & 255},${(token >> 16) & 255})`;
+  document.body.getBoundingClientRect();
+  return true;
+};
+</script></body></html>

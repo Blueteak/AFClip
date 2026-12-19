@@ -1,9 +1,12 @@
 // Segmented hybrid GPU export:
 // - Native persistent D3D11 / MediaFoundation (NVDEC) / HLSL / Async-NVENC daemon
-//   handles all pure-video, multi-layer, VFR, animated-transform, fade, and
-//   built-in dissolve frames across up to 3 parallel warm NVENC workers.
-// - Parallel Electron+NVENC workers handle only frames that require Chromium
-//   (HTML graphics, custom effects, or non-dissolve transitions).
+//   handles all pure-video, multi-layer, VFR, animated-transform, fade, built-in
+//   dissolve, and graphic-overlaid frames across up to 3 parallel warm NVENC workers.
+// - Warm headless Electron graphic overlay daemon rasterizes ONLY transparent HTML
+//   graphic layers (zero-paint ImageBitmap fast path for canvas assets + transparent
+//   OSR for DOM graphics + identical-frame deduplication) and feeds them to HLSL.
+// - Parallel full-video Electron+NVENC workers are used only as fallback for custom
+//   HTML effects, non-dissolve transitions, or graphics sandwiched under video.
 const fs = require('node:fs');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
@@ -11,6 +14,7 @@ const runtime = require('../shared/runtime.cjs');
 const { at } = require('./timeline.cjs');
 const { frameIndex } = require('./decoder.cjs');
 const { renderNativePlan } = require('./native/daemon.cjs');
+const { rasterGraphics } = require('./graphic-daemon.cjs');
 
 const MAX_NATIVE_WORKERS = 3;
 const MAX_CHROMIUM_WORKERS = 3;
@@ -21,14 +25,13 @@ function isBuiltinDissolve(transition, projectMedia) {
   return asset?.metadata?.builtin === 'dissolve';
 }
 
-function buildNativeFrameLayers(items, projectMedia, media) {
-  if (items.length === 0) return [];
-  // Check for a built-in dissolve pair.
-  if (items.length === 2 && items[0].transition && items[1].transition?.id === items[0].transition.id) {
-    const tr = items[0].transition;
+function buildNativeVideoLayers(videoItems, projectMedia, media) {
+  if (videoItems.length === 0) return [];
+  if (videoItems.length === 2 && videoItems[0].transition && videoItems[1].transition?.id === videoItems[0].transition.id) {
+    const tr = videoItems[0].transition;
     if (!isBuiltinDissolve(tr, projectMedia)) return null;
-    const a = items[0].clipId === tr.fromClipId ? items[0] : items[1];
-    const b = a === items[0] ? items[1] : items[0];
+    const a = videoItems[0].clipId === tr.fromClipId ? videoItems[0] : videoItems[1];
+    const b = a === videoItems[0] ? videoItems[1] : videoItems[0];
     if (a.kind !== 'video' || b.kind !== 'video' || a.effects?.length || b.effects?.length) return null;
     const ma = media[a.mediaId], mb = media[b.mediaId];
     if (!ma?.file || !mb?.file || !ma.pts?.length || !mb.pts?.length) return null;
@@ -39,9 +42,8 @@ function buildNativeFrameLayers(items, projectMedia, media) {
       { item: b, opacity: b.opacity * prog, additive: 1 }
     ];
   }
-  // General single or multi-layer video frames (with any transform, fade, speed, VFR).
   const layers = [];
-  for (const item of items) {
+  for (const item of videoItems) {
     if (item.kind !== 'video' || item.effects?.length || item.transition) return null;
     const m = media[item.mediaId];
     if (!m?.file || !m.pts?.length) return null;
@@ -50,18 +52,49 @@ function buildNativeFrameLayers(items, projectMedia, media) {
   return layers;
 }
 
-function classifySegments({ plan, project, media, begin, end }) {
+function classifyFrame(items, projectMedia, media, graphics) {
+  if (items.length === 0) return { videoLayers: [], graphicItems: [] };
+  const videoItems = [];
+  const graphicItems = [];
+  let maxVideoTrack = -Infinity;
+  let minGraphicTrack = Infinity;
+
+  for (const item of items) {
+    if (item.kind === 'video') {
+      videoItems.push(item);
+      if (item.track > maxVideoTrack) maxVideoTrack = item.track;
+    } else if (item.kind === 'graphic') {
+      if (item.effects?.length || item.transition || !graphics[item.mediaId]) return null;
+      graphicItems.push(item);
+      if (item.track < minGraphicTrack) minGraphicTrack = item.track;
+    } else {
+      return null;
+    }
+  }
+  // Graphics must sit above video layers to composite cleanly as a single top overlay pass.
+  if (graphicItems.length && videoItems.length && minGraphicTrack < maxVideoTrack) return null;
+  const videoLayers = buildNativeVideoLayers(videoItems, projectMedia, media);
+  if (!videoLayers) return null;
+  return { videoLayers, graphicItems };
+}
+
+function classifySegments({ plan, project, media, graphics, begin, end, allowGraphicOverlay }) {
   const fps = project.fps.num / project.fps.den;
   const total = Math.ceil((end - begin) * fps - 1e-8);
   const frameLayers = new Array(total);
+  const graphicRequests = [];
   const segments = [];
 
   for (let f = 0; f < total; f++) {
     const time = begin + f / fps;
     const items = at(plan, time).filter(i => i.kind !== 'audio');
-    const layers = buildNativeFrameLayers(items, project.media, media);
-    frameLayers[f] = layers;
-    const type = layers ? 'native' : 'chromium';
+    const classified = classifyFrame(items, project.media, media, graphics);
+    const useNative = classified && (allowGraphicOverlay || classified.graphicItems.length === 0);
+    frameLayers[f] = useNative ? classified.videoLayers : null;
+    if (useNative && classified.graphicItems.length) {
+      graphicRequests.push({ frame: f, items: classified.graphicItems });
+    }
+    const type = useNative ? 'native' : 'chromium';
     const prev = segments.at(-1);
     if (prev && prev.type === type) {
       prev.count++;
@@ -70,13 +103,12 @@ function classifySegments({ plan, project, media, begin, end }) {
     }
   }
 
-  return { total, segments, frameLayers };
+  return { total, segments, frameLayers, graphicRequests };
 }
 
 function splitNativeChunks(nativeSegments) {
   const totalNative = nativeSegments.reduce((s, x) => s + x.count, 0);
   if (!totalNative) return [];
-  // Split long native runs across up to 3 warm NVENC workers to saturate RTX multi-NVENC.
   const desired = totalNative >= 240 ? MAX_NATIVE_WORKERS : totalNative >= 90 ? 2 : 1;
   const chunks = [];
   for (const seg of nativeSegments) {
@@ -95,12 +127,19 @@ function splitNativeChunks(nativeSegments) {
   return chunks;
 }
 
-function writeNativePlanFile({ planFile, outH264, chunk, frameLayers, renderConfig, isReview }) {
+function writeNativePlanFile({ planFile, outH264, chunk, frameLayers, renderConfig, isReview, overlayData }) {
   const { project, media, width, height } = renderConfig;
   const qp = isReview ? 20 : 16;
   const preset = isReview ? 'p1' : 'p4';
   const lines = [];
   lines.push(`HEADER ${width} ${height} ${project.resolution.width} ${project.resolution.height} ${project.fps.num} ${project.fps.den} ${qp} ${preset} ${JSON.stringify(outH264.replaceAll('\\', '/'))}`);
+
+  if (overlayData && overlayData.overlays.length) {
+    lines.push(`OVERLAY_PACK ${JSON.stringify(overlayData.packFile.replaceAll('\\', '/'))}`);
+    for (const ov of overlayData.overlays) {
+      lines.push(`OVERLAY ${ov.id} ${ov.width} ${ov.height} ${ov.offset} ${ov.isBgra} ${ov.premultiplied}`);
+    }
+  }
 
   const srcIds = new Map();
   let nextSrcId = 1;
@@ -113,9 +152,11 @@ function writeNativePlanFile({ planFile, outH264, chunk, frameLayers, renderConf
     return id;
   };
 
+  const frameMap = overlayData?.frameMap || {};
   for (let f = chunk.start; f < chunk.start + chunk.count; f++) {
     const layers = frameLayers[f];
-    lines.push(`FRAME ${layers.length}`);
+    const ovId = frameMap[f];
+    lines.push(`FRAME ${layers.length + (ovId ? 1 : 0)}`);
     for (const { item, opacity, additive } of layers) {
       const m = media[item.mediaId];
       const idx = frameIndex(m.pts, item.sourceTime);
@@ -123,6 +164,9 @@ function writeNativePlanFile({ planFile, outH264, chunk, frameLayers, renderConf
       lines.push(
         `LAYER ${getSrcId(item.mediaId)} ${m.pts[idx]} ${tr.x || 0} ${tr.y || 0} ${tr.scale ?? 1} ${tr.rotation || 0} ${tr.fit === 'fill' ? 1 : 0} ${tr.zoom ?? 1} ${tr.cropX ?? 0.5} ${tr.cropY ?? 0.5} ${opacity} ${additive}`
       );
+    }
+    if (ovId) {
+      lines.push(`OVERLAY_LAYER ${ovId} 1`);
     }
   }
   lines.push('END');
@@ -164,7 +208,14 @@ async function renderFastExport({ config, renderConfig, work, scratch, run, emit
   const started = performance.now();
   const isReview = config.kind === 'review';
   const tempRoot = scratch || work;
-  const { total, segments, frameLayers } = classifySegments(renderConfig);
+  // First pass with graphic overlays enabled; if a full-res export has > 90 graphic
+  // frames, zero-readback shared-texture Chromium+NVENC workers avoid multi-GB CPU
+  // overlay readbacks and run concurrently with the native GPU daemon for non-graphic spans.
+  let classified = classifySegments({ ...renderConfig, allowGraphicOverlay: true });
+  if (!isReview && classified.graphicRequests.length > 90) {
+    classified = classifySegments({ ...renderConfig, allowGraphicOverlay: false });
+  }
+  const { total, segments, frameLayers, graphicRequests } = classified;
 
   const nativeSegs = segments.filter(s => s.type === 'native');
   const chromiumSegs = segments.filter(s => s.type === 'chromium');
@@ -205,10 +256,37 @@ async function renderFastExport({ config, renderConfig, work, scratch, run, emit
     });
   };
 
-  emit({ type: 'progress', phase: 'render', progress: 0.1, frame: 0, totalFrames: total, message: `Native GPU fast-path (${gpuFrames}/${total} VRAM frames)` });
+  emit({ type: 'progress', phase: 'render', progress: 0.1, frame: 0, totalFrames: total, message: `Native GPU fast-path (${gpuFrames}/${total} VRAM frames, ${graphicRequests.length} graphic overlays)` });
+
+  // Phase 3: Rasterize ONLY transparent graphic overlays via warm Electron daemon.
+  let overlayData = null;
+  let graphicStats = null;
+  if (graphicRequests.length) {
+    const usedClipIds = new Set();
+    for (const req of graphicRequests) {
+      for (const it of req.items) usedClipIds.add(it.clipId);
+    }
+    const graphicClips = renderConfig.project.clips
+      .filter(c => usedClipIds.has(c.id))
+      .map(c => ({ id: c.id, mediaId: c.mediaId }));
+    const packFile = path.join(segDir, 'overlays.bin');
+    const res = await rasterGraphics({
+      width: renderConfig.width,
+      height: renderConfig.height,
+      logicalWidth: renderConfig.project.resolution.width,
+      logicalHeight: renderConfig.project.resolution.height,
+      graphics: renderConfig.graphics,
+      clips: graphicClips,
+      frames: graphicRequests,
+      packFile
+    });
+    cancelCheck();
+    overlayData = { packFile, overlays: res.overlays, frameMap: res.frameMap };
+    graphicStats = { frames: res.totalCount, unique: res.uniqueCount, ms: Math.round(res.ms) };
+  }
 
   for (const chunk of nativeChunks) {
-    writeNativePlanFile({ planFile: chunk.planFile, outH264: chunk.out, chunk, frameLayers, renderConfig, isReview });
+    writeNativePlanFile({ planFile: chunk.planFile, outH264: chunk.out, chunk, frameLayers, renderConfig, isReview, overlayData });
   }
 
   const nativePromise = Promise.all(nativeChunks.map(async chunk => {
@@ -276,7 +354,8 @@ async function renderFastExport({ config, renderConfig, work, scratch, run, emit
       gpuFrames,
       chromiumFrames,
       nativeChunks: nativeChunks.length,
-      chromiumWorkers: chromiumBatches.length
+      chromiumWorkers: chromiumBatches.length,
+      graphicOverlay: graphicStats
     }
   };
 }
