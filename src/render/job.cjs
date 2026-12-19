@@ -8,7 +8,7 @@ const { performance } = require('node:perf_hooks');
 const ffmpeg = require('ffmpeg-static'), ffprobe = require('../shared/ffprobe.cjs');
 const { compile, seconds, automationPoints, automationExpression } = require('./timeline.cjs');
 const { renderClip, raw } = require('./clip-audio.cjs');
-const { getFrameIndex, decodeFrameTimestamps } = require('./frame-index.cjs');
+const { getFrameIndex, lookupFrameIndex, decodeFrameTimestamps } = require('./frame-index.cjs');
 const { verifyOutput } = require('./verify.cjs');
 const { reviewSize, reviewFilter, reviewDimensions } = require('../shared/review-image.cjs');
 const config = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
@@ -119,7 +119,10 @@ async function main() {
     return config.kind === 'frame' ? begin >= c.visibleStart && begin < c.visibleEnd : c.visibleEnd > begin && c.visibleStart < end;
   }).map(c => c.mediaId));
   for(const c of plan.clips)if(used.has(c.mediaId)){for(const e of c.effects||[])used.add(e.assetId);for(const tr of c.transitions)used.add(tr.assetId);}
-  const media = {}, graphics = {}, indexing = []; let prepared = 0, indexCacheHits = 0;
+  const media = {}, graphics = {}, indexing = [], pictures = []; let prepared = 0, indexCacheHits = 0;
+  function sourceReady() {
+    emit({ type: 'progress', phase: 'prepare', progress: ++prepared / used.size * .1, message: `Prepared ${prepared}/${used.size} sources` });
+  }
   emit({ type: 'progress', phase: 'prepare', progress: 0, message: 'Inspecting source timestamps and graphics' });
   for (const m of project.media) {
     if (!used.has(m.id)) { media[m.id] = { kind: m.kind }; continue; }
@@ -140,24 +143,44 @@ async function main() {
       graphics[m.id] = { asset:m.metadata.asset, root: snapshot, url: `afclip-graphic://${m.id}/index.html`, width: m.metadata.asset ? project.resolution.width : m.metadata.logicalWidth || 1920, height: m.metadata.asset ? project.resolution.height : m.metadata.logicalHeight || 1080 };
     } else if (m.kind === 'video' || m.kind === 'image') {
       if (m.kind === 'video' && (m.metadata.colorSpace !== 'bt709' || m.metadata.colorTransfer !== 'bt709' || m.metadata.colorRange === 'pc')) throw new Error(`This SDR renderer needs tagged limited-range BT.709 video: ${file}`);
-      const indexStarted = performance.now();
+      pictures.push(m);
+      continue;
+    }
+    sourceReady();
+  }
+  // Overlap small cache reads, keeping probes, eviction and writes serial.
+  const cacheDir = path.join(config.projectDir, 'cache', 'frame-index');
+  const indexStarted = performance.now();
+  for (let i = 0; i < pictures.length; i += 8) {
+    cancelCheck();
+    const batch = await Promise.all(pictures.slice(i,i+8).map(async m => {
+      const start = performance.now(), file = media[m.id].file;
+      const lookup = m.kind === 'video' ? await lookupFrameIndex({ file, cacheDir }) : null;
+      return { m, file, lookup, readMs: performance.now() - start };
+    }));
+    for (const { m, file, lookup, readMs } of batch) {
+      cancelCheck();
+      const start = performance.now();
       const indexed = m.kind === 'image' ? { pts: [0], cacheHit: false, method: 'image' } : await getFrameIndex({
-        file, cacheDir: path.join(config.projectDir, 'cache', 'frame-index'),
+        file, cacheDir, lookup,
+        // Hits touch timestamps but never grow the cache. Writes still enforce the budget.
+        pruneOnHit: indexCacheHits === 0,
         packetProbe: async () => JSON.parse((await run(`packets-${m.id}`, ffprobe, ['-v', 'error', '-select_streams', 'v:0', '-show_packets', '-show_entries', 'packet=pts,dts,flags:stream=id,codec_name,codec_tag_string,time_base,nb_frames,field_order,start_pts:format=format_name', '-of', 'json', file], true)).toString()),
         // The Apple Silicon probe defaults to one decode thread. Keep exact
         // decoded timestamps, but let it use the available cores on macOS.
         probe: async () => decodeFrameTimestamps(JSON.parse((await run(`index-${m.id}`, ffprobe, ['-v', 'error', ...(process.platform === 'darwin' ? ['-threads', '0'] : []), '-select_streams', 'v:0', '-show_frames', '-show_entries', 'frame=best_effort_timestamp:stream=time_base', '-of', 'json', file], true)).toString()))
       });
-      indexing.push({ mediaId: m.id, method: indexed.method, cacheHit: indexed.cacheHit, frames: indexed.pts.length, ms: performance.now() - indexStarted });
+      indexing.push({ mediaId: m.id, method: indexed.method, cacheHit: indexed.cacheHit, frames: indexed.pts.length, ms: readMs + performance.now() - start });
       const index = indexed.pts; if (indexed.cacheHit) indexCacheHits++;
       if (!index.length || index.some(x => !Number.isFinite(x))) throw new Error(`Missing presentation timestamps: ${file}`);
       const stream = m.metadata.streams?.find(s => s.codec_type === 'video');
       const base = String(stream?.time_base || '').split('/').map(Number);
       const startTime = Number.isSafeInteger(stream?.start_pts) && base.length === 2 && base[1] ? stream.start_pts * base[0] / base[1] : Number(stream?.start_time || 0);
       Object.assign(media[m.id], { pts: index.map(t => t - startTime), width: m.metadata.width, height: m.metadata.height });
+      sourceReady();
     }
-    emit({ type: 'progress', phase: 'prepare', progress: ++prepared / used.size * .1, message: `Prepared ${prepared}/${used.size} sources` });
   }
+  const indexMs = pictures.length ? performance.now() - indexStarted : 0;
   const nativePreview = config.kind === 'preview' && config.nativePreview;
   const audio = config.kind === 'frame' || config.reviewMode === 'video' || end <= begin || nativePreview ? null : await audioMix(plan, begin, end);
   const nativeEncoder = config.mode === 'gpu' && !['frame', 'preview'].includes(config.kind) ? await require('./native/build.cjs')() : null;
@@ -248,7 +271,7 @@ async function main() {
   cancelCheck(); fs.renameSync(partial, config.output); partial = null;
   const wallMs = performance.now() - started;
   emit({ type: 'complete', output: config.output, kind: config.kind, width, height, ...imageDimensions, frameTime: config.frameTime, duration: end - begin, frames: stats.frames,
-    stats: { ...stats, wallMs, verification, indexCacheHits, indexMs: indexing.reduce((sum, entry) => sum + entry.ms, 0), indexing, audioClips: audio?.clips || 0, sourceDecode: 'software', composition: config.mode, encoder: config.kind === 'frame' ? 'png' : config.mode === 'gpu' ? 'NVENC D3D11' : 'libx264', rawFrameCacheBytes: 0 } });
+    stats: { ...stats, wallMs, verification, indexCacheHits, indexMs, indexing, audioClips: audio?.clips || 0, sourceDecode: 'software', composition: config.mode, encoder: config.kind === 'frame' ? 'png' : config.mode === 'gpu' ? 'NVENC D3D11' : 'libx264', rawFrameCacheBytes: 0 } });
 }
 function cleanIntermediates() {
   // All targets are fixed children of this job's resolved render directory.

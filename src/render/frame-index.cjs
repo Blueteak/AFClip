@@ -78,9 +78,7 @@ async function prune(cacheDir, limit) {
   }
 }
 
-// probe() belongs to the worker so its existing subprocess cancellation still applies.
-// Both probes return presentation times, never packet DTS or assumed CFR times.
-async function getFrameIndex({ file, cacheDir, probe, packetProbe, maxBytes = DEFAULT_LIMIT }) {
+async function lookupFrameIndex({ file, cacheDir, maxBytes = DEFAULT_LIMIT }) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error('Invalid frame-index cache limit');
   const before = await identity(file), fingerprint = JSON.stringify(before);
   const key = createHash('sha256').update(fingerprint).digest('hex');
@@ -93,11 +91,22 @@ async function getFrameIndex({ file, cacheDir, probe, packetProbe, maxBytes = DE
         if (cached.fingerprint === fingerprint && valid(cached.pts)) {
           const now = new Date();
           await fs.utimes(cacheFile, now, now).catch(() => {});
-          await prune(cacheDir, maxBytes).catch(() => {});
-          return { pts: cached.pts, cacheHit: true, key, method: cached.method || 'decoded' };
+          return { hit: { pts: cached.pts, cacheHit: true, key, method: cached.method || 'decoded' } };
         }
       }
     } catch { /* Missing, corrupt, or unavailable cache is regenerated from the source. */ }
+  }
+  return { fingerprint, key, cacheFile };
+}
+
+// probe() belongs to the worker so its existing subprocess cancellation still applies.
+// Both probes return presentation times, never packet DTS or assumed CFR times.
+async function getFrameIndex(options) {
+  const { file, cacheDir, probe, packetProbe, maxBytes = DEFAULT_LIMIT } = options;
+  const { hit, fingerprint, key, cacheFile } = options.lookup || await lookupFrameIndex(options);
+  if (hit) {
+    if (options.pruneOnHit !== false) await prune(cacheDir, maxBytes).catch(() => {});
+    return hit;
   }
   // Honor a reduced or disabled cache budget even when the next index is too large
   // to cache. The directory need not exist on a project's first render.
@@ -144,4 +153,4 @@ async function getFrameIndex({ file, cacheDir, probe, packetProbe, maxBytes = DE
   return { pts, cacheHit: false, key, method };
 }
 
-module.exports = { getFrameIndex, decodeFrameTimestamps, packetFrameTimestamps };
+module.exports = { getFrameIndex, lookupFrameIndex, decodeFrameTimestamps, packetFrameTimestamps };
