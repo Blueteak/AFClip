@@ -18,7 +18,7 @@
 - After changes that require an GUI restart, close and reopen it on the same project automatically.
 
 ## UI Design
-- If you are a GPT Model and your task requires creating a new UI Element/Style instead of reusing an existing one, spin up a Claude Opus 5.5 Sub-Agent for that task.
+- If you are a GPT Model and your task requires creating a new UI Element/Style instead of reusing an existing one, spin up a Claude Opus 5.6 Sub-Agent for that task.
 - Professional, sleek, Dark Mode
 - Style reference: Unity 6 Editor dark skin. Keep new UI consistent with it
     - Colors: #383838 panels on #191919 dock gaps, #2A2A2A inset fields, #585858 bevelled buttons, #46607C checked, #2C5D87 selection, #3A79BB focus
